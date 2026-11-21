@@ -24,13 +24,13 @@ from rio_visualizer.data.constants import (
     FIELDER_SLIDINGCATCH_ABILITY,
     FIELDER_STARTING_COORDINATES,
 )
-from pyrio.hit_simulator.hit_simulation import (
+from pyrio.hit_simulation import (
     BatterAttributes,
     HitInputs,
     HitOverrides,
     simulate_hit,
 )
-from pyrio.hit_simulator import hit_simulation as hit_sim
+from pyrio import hit_simulation as hit_sim
 from pyrio.stat_file_parser import StatObj, EventObj, EventSearch
 
 try:
