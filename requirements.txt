@@ -1,8 +1,9 @@
+# The desktop app (main.py). The web server (web_server.py) needs only pyrio.
 pygame
 pyopengl
 pysimplegui
 numpy
 
-# Hit simulation engine (pyRio submodule). Run `git submodule update --init`
-# to fetch it, then these provide pyRio's runtime deps.
--r pyRio/requirements.txt
+# pyrio is the submodule: `git submodule update --init`. It needs only the
+# standard library, and rio_visualizer puts it on the path, so there's nothing
+# to install for it; `pip install -e ./pyrio` works too.

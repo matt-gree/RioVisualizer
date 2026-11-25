@@ -1,7 +1,7 @@
 import time, json, copy
 
-from rio_visualizer.utils import get_data
 from rio_visualizer import api
+from pyrio import Character, Hand, Position
 import PySimpleGUI as sg
 from random import randint
 from rio_visualizer.utils.viscolor import contrast_color
@@ -133,54 +133,37 @@ class RenderedBattingScene:
     def draw_fielders(self):
         for fielder_pos in fieldersShown:
             try:
-                #fielder_pos = self.batting_json.get("choose_fielder", 7)
-                fielder_id = fielder_charID[fielder_pos]    
-                dive_type = self.batting_json.get("dive_type", "popfly")
-                ball_hangtime = self.batting_json.get("hangtime", 100)
-
-                fielder_coordinates = Vector3(FIELDER_STARTING_COORDINATES[fielder_pos][0],0.5,FIELDER_STARTING_COORDINATES[fielder_pos][1])
+                reach = api.fielder_reach(
+                    Character(fielder_charID[fielder_pos]),
+                    Position(fielder_pos),
+                    self.batting_json.get("hangtime", 100),
+                    self.batting_json.get("dive_type", "popfly"),
+                )
+                fielder_coordinates = Vector3(*reach["coords"])
 
                 self.screen.draw_cube(
                     position    = fielder_coordinates,
                     scale       = Vector3(1,1,1),
-                    filled      = True, 
+                    filled      = True,
                     color       = (0, 255, 255))
 
-                sliding_catch_mult =  1 if FIELDER_SLIDINGCATCH_ABILITY[fielder_id] == 0 else 1.2
-                dive_frame_upper = 45 if FIELDER_SLIDINGCATCH_ABILITY[fielder_id] == 0 else 60
-                dive_frame_lower = 6
-
-                jogging_speed = FIELDER_JOGGING_SPEED[fielder_id]
-                sprint_mult = 1.4
-                dive_range = FIELDER_DIVE_RANGE[fielder_id]
-
-                fielder_control_frames = max(ball_hangtime - FIELDER_LOCKOUT_BYPOSITION[fielder_pos], 0)
-
-                running_distance = fielder_control_frames * jogging_speed * sprint_mult
-                dive_max_distance = max(fielder_control_frames-dive_frame_upper,0) * jogging_speed * sprint_mult + dive_range + min(fielder_control_frames, dive_frame_upper) * jogging_speed * sprint_mult * sliding_catch_mult
-            
-                if dive_type == "popfly" or fielder_pos > 5:
-                    lineHeight = 0.01
-                elif dive_type == "linedrive":
-                    lineHeight = 2.78 if fielder_id == 2 else 2.5
-
                 self.screen.draw_cylinder(
-                    bottom_center_point = fielder_coordinates, 
-                    radius              = running_distance / 2,
-                    height              = lineHeight, 
-                    line_width          = 5, 
+                    bottom_center_point = fielder_coordinates,
+                    radius              = reach["running_radius"],
+                    height              = reach["line_height"],
+                    line_width          = 5,
                     color               = (0,0,255)
                 )
                 self.screen.draw_cylinder(
-                    bottom_center_point = fielder_coordinates, 
-                    radius              = dive_max_distance / 2, 
-                    height              = lineHeight, 
+                    bottom_center_point = fielder_coordinates,
+                    radius              = reach["dive_radius"],
+                    height              = reach["line_height"],
                     line_width          = 5,
                     color               = (255, 0, 0)
                 )
             except:
                 pass
-    
+
     def draw_fps(self):
         try:
             if self.batting_json.get("show_fps", False) == True:
@@ -195,44 +178,30 @@ class RenderedBattingScene:
         except:
             pass
 
+    def _batter_boxes(self):
+        return api.batter_boxes(
+            Character(self.batting_json.get("batter_id", 0)),
+            self.batting_json.get("batter_x", 0),
+            Hand(self.batting_json.get("handedness", 0)),
+        )
+
     def draw_batter(self):
         try:
-            batter_x = self.batting_json.get("batter_x", 0)
-            handedness = self.batting_json.get("handedness", 0)
-            batter_id = self.batting_json.get("batter_id", 0)
-
-            hbox_batter = get_data.get_hitbox(batter_id)
-                
-            batter_width = hbox_batter[0] / 100
-            batter_hitbox_near =  hbox_batter[1] / 100
-            batter_hitbox_far =  hbox_batter[2] / -100
-
-            batter_offset_x = BATTER_HITBOXES[batter_id]["EasyBattingSpotHorizontal"]
-            batter_offset_z = BATTER_HITBOXES[batter_id]["EasyBattingSpotVertical"]
-
-            if handedness == 1:
-                batter_x *= -1
-                batter_offset_x *= -1
-                batter_hitbox_near *= -1
-                batter_hitbox_far *= -1
-            
-            height = 2
-            slight_offset = 0.001
-
-            for p in [batter_hitbox_near, batter_hitbox_far]:
+            boxes = self._batter_boxes()
+            for box in boxes["boxes"]:
                 self.screen.draw_cube(
-                    position    = Vector3(batter_x + batter_offset_x, slight_offset, batter_offset_z), 
-                    scale       = Vector3(p, height, batter_width), 
-                    offset      = Vector3(p/2, height/2, batter_width/2), 
-                    filled      = False, 
+                    position    = Vector3(*box["center"]),
+                    scale       = Vector3(*box["size"]),
+                    filled      = False,
                     color       = (0, 255, 255)
                 )
-            
+
+            x, y, z = boxes["label_pos"]
             self.screen.draw_text(
-                text                = get_data.get_name(batter_id), 
-                start_point         = Vector3(batter_x + batter_offset_x, slight_offset, batter_offset_z - slight_offset), 
-                direction_vector    = Vector3(1, 0, 0), 
-                text_size           = 24, 
+                text                = boxes["name"],
+                start_point         = Vector3(x, y, z - 0.001),
+                direction_vector    = Vector3(1, 0, 0),
+                text_size           = 24,
                 rendered_height     = 0.25
             )
 
@@ -241,25 +210,14 @@ class RenderedBattingScene:
 
     def draw_bat(self):
         try:
-            batter_x = self.batting_json.get("batter_x", 0)
-            handedness = self.batting_json.get("handedness", 0)
-            batter_id = self.batting_json.get("batter_id", 0)
-
-            if handedness == 1:
-                batter_x *= -1
-
-            near_far = get_data.get_bat_hitbox(batter_id, 0, handedness)
-            
-            for p in near_far:
+            for box in self._batter_boxes()["bat_boxes"]:
                 self.screen.draw_cube(
-                    position    = Vector3(batter_x, 1, 0), 
-                    scale       = Vector3(p, 0.1, 0.1), 
-                    offset      = Vector3(p / 2, 0, 0)
+                    position    = Vector3(*box["center"]),
+                    scale       = Vector3(*box["size"]),
                 )
 
         except:
             pass
-
 
     def draw_ball_path(self):
         try:

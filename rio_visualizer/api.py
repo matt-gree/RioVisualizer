@@ -1,45 +1,62 @@
-"""Importable simulation surface for RioVisualizer.
+"""RioVisualizer's simulation surface, on pyrio.
 
-Wraps the pure-Python batting calculation (``rio_visualizer.calc``) in the
-``simulate()`` contract that the Three.js front end speaks, plus stadium and
-character helpers. Standard-library only — no pygame, no network. Both the
-standalone ``web_server.py`` and PRSH import from here.
+The Three.js front end, the desktop app and PRSH all come through here. This
+module does two jobs and only two:
 
-Paths are package-relative (resolved from this file), so importing works
-regardless of the current working directory.
+- translate the front end's request schema (numeric ids, ``hit_type``,
+  ``num_stars``, ``override_*``) into pyrio's typed inputs, and pyrio's
+  results back into the JSON the renderer reads;
+- keep what is the visualizer's own: the stadium payload with its rendering
+  extras, and the fielder-reach estimate it draws.
+
+Every game rule (the hit, the live ball, character data, fielder starts and
+lockouts, stat-file decoding) is pyrio's. Standard library and pyrio only: no
+pygame, no network. Paths are package-relative, so the working directory
+doesn't matter.
 """
-import copy
-import json
-from pathlib import Path
-from random import randint
 
-from rio_visualizer.utils import get_data
-from rio_visualizer.data.constants import (
-    BATTER_HITBOXES,
-    BUNT,
-    CHARACTERNAME_TO_ID,
-    FIELDER_DIVE_RANGE,
-    FIELDER_JOGGING_SPEED,
-    FIELDER_LOCKOUT_BYPOSITION,
-    FIELDER_SLIDINGCATCH_ABILITY,
-    FIELDER_STARTING_COORDINATES,
+from __future__ import annotations
+
+import json
+import random
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pyrio
+from pyrio import (
+    Ability,
+    AtBatResult,
+    Character,
+    ChargeType,
+    Hand,
+    InputDirection,
+    MoonshotStatus,
+    PitchType,
+    Position,
+    Side,
+    Stadium,
+    SwingType,
 )
-from pyrio.hit_simulation import (
-    BatterAttributes,
+from pyrio.geometry import FIELDER_LOCKOUT_FRAMES, FIELDER_START_LOCATIONS
+from pyrio.sim import (
+    ContactRecord,
     HitInputs,
     HitOverrides,
+    HitResult,
+    LiveBallEvent,
+    LiveBallEventKind,
+    LiveBallOutcome,
+    LiveBallResult,
+    play_out,
+    simulate_contacts,
     simulate_hit,
 )
-from pyrio import hit_simulation as hit_sim
-from rio_visualizer import physics
-from pyrio.stat_file_parser import StatObj, EventObj, EventSearch
-
-try:
-    from pyrio import rio_tags
-except Exception:  # pragma: no cover - rio_tags is optional
-    rio_tags = None
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
+# The collision meshes as extracted from the game. pyrio bundles the same files
+# (it checks them by sha256); this copy is what the baked paint below indexes,
+# triangle by triangle and vertex by vertex, so the renderer reads it raw.
 STADIUM_DIR = DATA_DIR / "stadiums"
 # Per-stadium additions merged into the stadium payload by load_stadium():
 #   <name>.paint.json    where each triangle sits in the park's baked
@@ -48,133 +65,119 @@ STADIUM_DIR = DATA_DIR / "stadiums"
 #                        surface (tools/bake_paint.py)                 -> "Colours"
 #   <name>.plan.json     the colours look's field plan: the playing field as
 #                        vector shapes, web/parks/<slug>.svg (tools/trace_fields.py) -> "Plan"
-#   <name>.park.json     hazards, pads and set pieces (hand-kept)      -> "Park"
+#   <name>.park.json     hazards, pads and set pieces (tools/build_parks.py;
+#                        pyrio bundles the same sheets for its live ball) -> "Park"
 EXTRAS_DIR = DATA_DIR / "extras"
 _EXTRAS = (("Paint", "paint"), ("Colours", "colours"), ("Plan", "plan"), ("Park", "park"))
 
-POSITION_NAMES = ["P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF"]
-
-DEFAULT_RANDS = {"rand_1": 1565, "rand_2": 20008, "rand_3": 1628}
-DEFAULT_STADIUM = "Mario Stadium"
-
-
-# ------------------------------------------------------------------ pyRio glue
-# The front end speaks the legacy kwarg schema (numeric char ids, hit_type,
-# num_stars, override_*). These helpers translate that into pyRio's HitInputs /
-# HitOverrides, run simulate_hit, and translate the HitResult back.
-
-def _resolve_star(is_star_hit, swing, num_stars, charge_up, is_captain,
-                  captain_star_hit_pitch, non_captain_star_swing):
-    """Reduce the visualizer's (num_stars, is_batter_captain) controls to pyRio's
-    is_star / five_star_dinger booleans, mirroring the pre-pipeline star
-    resolution the old calc_batting.calculateValues did. pyRio's own
-    _resolve_star_swing then performs the captain/non-captain split from the
-    character's attributes. Returns (is_star, five_star_dinger)."""
-    if not is_star_hit or swing == BUNT or num_stars == 0:
-        return False, False
-    # Fully-charged 5-star swing -> Moonshot (the connected 5-star dinger).
-    if charge_up == 1.0 and num_stars >= 5:
-        return True, True
-    if captain_star_hit_pitch == 0:
-        # Non-captain character: only a real non-captain star swing qualifies.
-        if non_captain_star_swing == 0:
-            return False, False
-        return True, False
-    if is_captain:
-        return num_stars >= 1, False
-    # Captain-class character not set as this lineup's captain needs 2+ stars.
-    return num_stars >= 2, False
+DEFAULT_STADIUM = Stadium.MARIO_STADIUM.label
+DEFAULT_SEEDS = (1565, 20008, 1628)
+"""The RNG values a what-if hit uses when the request names none."""
 
 
-def build_hit_inputs(**kwargs):
-    """Build a pyRio HitInputs from the legacy front-end kwargs. Unknown keys
-    (display toggles, fielder options, etc.) are ignored."""
-    batter_id = kwargs.get("batter_id", 0)
-    swing = kwargs.get("hit_type", 0)
-    charge_up = kwargs.get("charge_up", 0.0)
+# ------------------------------------------------------------------ requests
+# The front end's codes for what it sends. Its pitch_type folds the charge
+# type in, and its hit_type plus is_star_hit say what pyrio's SwingType says.
 
-    attrs = BatterAttributes.from_name(batter_id)
-    is_star, five_star_dinger = _resolve_star(
-        kwargs.get("is_star_hit", False),
-        swing,
-        kwargs.get("num_stars", 4),
-        charge_up,
-        kwargs.get("is_batter_captain", False),
-        attrs.captain_star_hit_pitch,
-        attrs.non_captain_star_swing,
-    )
+_PITCHES: dict[int, tuple[PitchType, ChargeType | None]] = {
+    0: (PitchType.CURVE, None),
+    1: (PitchType.CHARGE, ChargeType.SLIDER),
+    2: (PitchType.CHARGE, ChargeType.PERFECT),
+    3: (PitchType.CHANGE_UP, None),
+}
+_STICK = {
+    "stick_up": InputDirection.UP,
+    "stick_down": InputDirection.DOWN,
+    "stick_left": InputDirection.LEFT,
+    "stick_right": InputDirection.RIGHT,
+}
 
-    starred = kwargs.get("is_starred", False)
-    overrides = HitOverrides(
-        vertical_zone=kwargs.get("override_vertical_range"),
-        vertical_angle=kwargs.get("override_vertical_angle"),
-        horizontal_angle=kwargs.get("override_horizontal_angle"),
-        power=kwargs.get("override_power"),
-    )
 
-    rng = {}
-    if kwargs.get("rand_1") is not None:
-        rng["rng1"] = kwargs["rand_1"]
-    if kwargs.get("rand_2") is not None:
-        rng["rng2"] = kwargs["rand_2"]
-    if kwargs.get("rand_3") is not None:
-        rng["rng3"] = kwargs["rand_3"]
+def build_hit_inputs(**kwargs: Any) -> HitInputs:
+    """pyrio's HitInputs from the front end's request keys. Unknown keys are ignored.
 
+    A star swing is sent as what the player did (``is_star_hit``, the team's
+    ``num_stars``, ``is_batter_captain``, the charge held); pyrio decides
+    which swing the game gives for it.
+    """
+    pitch, charge = _PITCHES[int(kwargs.get("pitch_type", 0))]
+    if kwargs.get("is_star_hit"):
+        swing = SwingType.STAR
+    else:
+        swing = SwingType.CHARGE if kwargs.get("hit_type", 0) == 1 else SwingType.SLAP
+    stick = InputDirection(0)
+    for key, direction in _STICK.items():
+        if kwargs.get(key):
+            stick |= direction
+    r1, r2, r3 = (int(kwargs.get(f"rand_{i}", DEFAULT_SEEDS[i - 1])) for i in (1, 2, 3))
+    starred = bool(kwargs.get("is_starred", False))
     return HitInputs(
-        batter_name=batter_id,
-        pitcher_name=kwargs.get("pitcher_id", 0),
-        pitch_type_val=kwargs.get("pitch_type", 0),
-        pos_x=kwargs.get("batter_x", 0.0),
-        ball_x=kwargs.get("ball_x", 0.0),
-        ball_z=kwargs.get("ball_z", 0.0),
-        batter_hand=kwargs.get("handedness", 0),
+        batter=Character(int(kwargs.get("batter_id", 0))),
+        pitcher=Character(int(kwargs.get("pitcher_id", 0))),
+        pitch=pitch,
+        charge=charge,
         swing=swing,
-        is_star=is_star,
-        five_star_dinger=five_star_dinger,
-        charge_up=charge_up,
-        charge_down=kwargs.get("charge_down", 0.0),
-        chem_links=kwargs.get("chem", 0),
-        frame=kwargs.get("frame", 2),
-        input_up=kwargs.get("stick_up", False),
-        input_down=kwargs.get("stick_down", False),
-        input_left=kwargs.get("stick_left", False),
-        input_right=kwargs.get("stick_right", False),
-        easy_batting=kwargs.get("easy_batting", False),
-        batter_stars_on=starred,
-        pitcher_stars_on=starred,
-        overrides=overrides,
-        **rng,
+        hand=Hand(int(kwargs.get("handedness", 0))),
+        stick=stick,
+        batter_x=float(kwargs.get("batter_x", 0.0)),
+        ball_x=float(kwargs.get("ball_x", 0.0)),
+        ball_z=float(kwargs.get("ball_z", 0.0)),
+        charge_up=float(kwargs.get("charge_up", 0.0)),
+        charge_down=float(kwargs.get("charge_down", 0.0)),
+        contact_frame=int(kwargs.get("frame", 2)),
+        chem_links_on_base=int(kwargs.get("chem", 0)),
+        stars=int(kwargs.get("num_stars", 4)),
+        is_captain=bool(kwargs.get("is_batter_captain", False)),
+        batter_is_superstar=starred,
+        pitcher_is_superstar=starred,
+        is_easy_batting=bool(kwargs.get("easy_batting", False)),
+        stadium=_stadium(kwargs.get("stadium")) or Stadium.MARIO_STADIUM,
+        seeds=(r1, r2, r3),
+        overrides=HitOverrides(
+            vertical_zone=kwargs.get("override_vertical_range"),
+            vertical_angle_raw=kwargs.get("override_vertical_angle"),
+            horizontal_angle_raw=kwargs.get("override_horizontal_angle"),
+            power=kwargs.get("override_power"),
+        ),
     )
 
 
-def simulate_kwargs(**kwargs):
-    """Run the pyRio hit simulation for one set of legacy front-end kwargs.
-    Raises ValueError if the inputs would not make contact."""
+def simulate_kwargs(**kwargs: Any) -> HitResult:
+    """One what-if hit from the front end's request keys. Raises ValueError on a miss."""
     return simulate_hit(build_hit_inputs(**kwargs))
 
 
-def trajectory_points(result):
-    """HitResult trajectory ((x, y, z) tuples) -> [[x, y, z], ...]."""
-    return [[p[0], p[1], p[2]] for p in result.trajectory]
+def _stadium(name: object) -> Stadium | None:
+    if not name:
+        return None
+    try:
+        return Stadium(str(name))
+    except pyrio.UnknownCodeError:
+        return None
 
 
-def hit_details(result):
-    """Flatten a HitResult into a JSON-serializable dict for the details panel."""
+# ------------------------------------------------------------------ responses
+
+
+def hit_details(result: HitResult) -> dict[str, Any]:
+    """A HitResult as the details panel shows it."""
     return {
         "Contact": {
-            "Zone": result.contact_type_name,
+            "Zone": result.contact_type.label,
             "Quality": result.contact_quality,
             "Absolute": result.contact_absolute,
         },
         "Ball": {
-            "HorizontalAngle": result.horizontal_angle,
-            "VerticalAngle": result.vertical_angle,
+            "HorizontalAngle": result.horizontal_angle_raw,
+            "VerticalAngle": result.vertical_angle_raw,
             "HorizontalAngleDeg": result.horizontal_angle_deg,
             "VerticalAngleDeg": result.vertical_angle_deg,
             "Power": result.power,
-            "Velocity": list(result.velocity),
-            "Acceleration": list(result.acceleration),
+            "Velocity": list(result.velocity_per_frame),
+            "Acceleration": list(result.acceleration_per_frame),
             "BallEnergy": result.ball_energy,
+            "StarSwing": None if result.star_swing is None else result.star_swing.label,
+            "Moonshot": result.moonshot.label,
         },
         "Flight": {
             "Frames": result.hang_frames,
@@ -184,557 +187,447 @@ def hit_details(result):
     }
 
 
-
-# ------------------------------------------------------------------ live ball
-# pyRio's trajectory ends at the first ground contact. physics.continue_ball
-# plays the hit out in a park: bounces, the roll, walls, and the hazards.
-
-_stadium_cache = {}
+def trajectory_points(result: HitResult) -> list[list[float]]:
+    return [list(p) for p in result.trajectory]
 
 
-def _stadium(name):
-    """load_stadium(), parsed once per park."""
-    if name not in _stadium_cache:
-        _stadium_cache[name] = load_stadium(name)
-    return _stadium_cache[name]
-
-
-def _hit_seed(kwargs_or_inputs):
-    get = kwargs_or_inputs.get if isinstance(kwargs_or_inputs, dict) else lambda k, d=0: getattr(kwargs_or_inputs, k, d)
-    return (int(get("rand_1", get("rng1", 0)) or 0) * 31 + int(get("rand_2", get("rng2", 0)) or 0)) * 31 \
-        + int(get("rand_3", get("rng3", 0)) or 0)
-
-
-def play_out(path, result, stadium_name, **options):
-    """Extend a path dict in place with the ball's life after the flight.
-
-    Adds to ``path``:
-      points      now runs from contact to the end of the play
-      land_frame  index into points of the first ground contact (None if the
-                  ball left the park or was held first)
-      events      [{frame, type, pos, ...}] — land, bounce, wall, hazard,
-                  capture, release, star, panel, and the outcome
-      outcome     home_run | foul | ground_rule_double | stopped | fielded |
-                  in_play | caught
-    ``final`` and ``max_height_point`` keep describing the flight itself, so
-    the carry distance on screen is still the carry. Returns False (path
-    untouched) when the park is unknown."""
-    stadium = _stadium(stadium_name) if stadium_name else None
-    if stadium is None:
-        return False
-    garlic = getattr(result, "garlic_trajectory", None)
-    accel = (0.0, 0.0, 0.0) if garlic else result.acceleration
-    played = physics.continue_ball(stadium, result.trajectory, accel, **options)
-    path["points"] = played["points"]
-    path["land_frame"] = played["land_frame"]
-    path["events"] = played["events"]
-    path["outcome"] = played["outcome"]
-    # Where the landing marker goes. A home run keeps pyRio's projected landing
-    # as `final` (so the distance shown is the projected carry) and marks where
-    # it left the park; anything else lands where the park says it landed.
-    land = next((e for e in played["events"] if e["type"] == "land"), None)
-    last = played["events"][-1] if played["events"] else None
-    if played["outcome"] == "home_run":
-        path["mark"] = last["pos"]
-    elif land:
-        path["final"] = land["pos"]
-    elif last:
-        path["final"] = last["pos"]
-    return True
-
-
-def _live_options(batting_json):
+def _path(result: HitResult, **extra: Any) -> dict[str, Any]:
+    points = trajectory_points(result)
     return {
-        "seed": batting_json.get("hazard_seed", _hit_seed(batting_json)),
-        "hazards": batting_json.get("hazards", True) is not False,
-        "mystery_blocks": batting_json.get("mystery_blocks"),
-        "star_plants": batting_json.get("star_plants"),
+        "points": points,
+        "final": points[-1],
+        "max_height_point": list(max(result.trajectory, key=lambda p: p[1])),
+        **extra,
     }
 
 
-def compute_paths(batting_json, out):
-    count = 1 if "override_vertical_range" in batting_json else 5
+# The renderer and hazards.js read the live ball's events in the dict shape
+# RioVisualizer's physics.py wrote before pyrio took it over.
+_EVENT_KEYS = {
+    "surface": "surface",
+    "hazard": "hazard",
+    "result": "result",
+    "block": "variant",
+    "label": "label",
+    "fall_speed": "fall",
+    "heading_deg": "heading",
+    "spin": "spin",
+    "is_star_plant": "star",
+}
 
-    for i in range(count):
-        kwargs = copy.deepcopy(batting_json)
-        if batting_json.get("show_one_hit", False) != True:
-            kwargs.setdefault("override_vertical_range", i)
-        for k, v in DEFAULT_RANDS.items():
-            kwargs.setdefault(k, v)
 
+def _event_json(event: LiveBallEvent) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "frame": event.frame,
+        "type": event.outcome.value if event.outcome else event.kind.value,
+        "pos": list(event.location),
+    }
+    for name, key in _EVENT_KEYS.items():
+        if (value := getattr(event, name)) is not None:
+            out[key] = value
+    if event.hazard_kind is not None:
+        out["what"] = event.hazard_kind.value
+    if event.is_assumed:
+        out["assumed"] = True
+    if event.is_approximate:
+        out["approx"] = True
+    return out
+
+
+def _apply_live_ball(path: dict[str, Any], played: LiveBallResult) -> None:
+    """Extend a path with the ball's life after the flight.
+
+    ``points`` then runs from contact to the end of the play; ``land_frame``
+    is the first ground contact (None if the ball never came down); ``events``
+    are the live ball's, and ``outcome`` how it settled. ``final`` keeps the
+    flight's projected landing on a home run, so the distance shown is the
+    carry, and ``mark`` is where the ball left the park; for anything else
+    ``final`` is where the park says the ball came down.
+    """
+    path["points"] = [list(p) for p in played.trajectory]
+    path["land_frame"] = played.land_frame
+    path["events"] = [_event_json(e) for e in played.events]
+    path["outcome"] = played.outcome.value
+    land = next((e for e in played.events if e.kind is LiveBallEventKind.LAND), None)
+    last = played.events[-1] if played.events else None
+    if played.outcome is LiveBallOutcome.HOME_RUN and last is not None:
+        path["mark"] = list(last.location)
+    elif land is not None:
+        path["final"] = list(land.location)
+    elif last is not None:
+        path["final"] = list(last.location)
+
+
+def _live_options(body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "seed": body.get("hazard_seed"),
+        "hazards": body.get("hazards", True) is not False,
+        "mystery_blocks": body.get("mystery_blocks"),
+        "star_plants": body.get("star_plants"),
+    }
+
+
+# ------------------------------------------------------------------ what-if hits
+
+
+def compute_paths(body: dict[str, Any], out: dict[str, Any]) -> None:
+    """The hit once per vertical zone, or once with a zone forced or left to the game.
+
+    With a ``stadium`` named, each is played out there (``live_ball: false``
+    stops at the first landing instead).
+    """
+    try:
+        inputs = build_hit_inputs(**body)
+    except (KeyError, ValueError, TypeError) as e:
+        out["errors"].append(f"inputs: {e}")
+        return
+    if body.get("override_vertical_range") is not None or body.get("show_one_hit"):
+        zones = [inputs.overrides.vertical_zone]
+    else:
+        zones = list(range(5))
+    live = _stadium(body.get("stadium")) is not None and body.get("live_ball", True) is not False
+    for zone in zones:
+        overrides = replace(inputs.overrides, vertical_zone=zone)
         try:
-            result = simulate_kwargs(**kwargs)
-        except Exception as e:
-            out["errors"].append(f"vertical range {i}: {e!r}")
+            hit = simulate_hit(replace(inputs, overrides=overrides))
+        except ValueError as e:
+            out["errors"].append(f"vertical range {zone}: {e}")
             continue
-
-        points = trajectory_points(result)
-        if len(points) == 0:
-            continue
-
-        path = {
-            "points": points,
-            "final": points[-1],
-            "max_height_point": max(points, key=lambda p: p[1]),
-            "vertical_range": kwargs.get("override_vertical_range"),
-        }
-        # With a park named, play the ball out in it (live_ball: false opts out).
-        if batting_json.get("stadium") and batting_json.get("live_ball", True) is not False:
+        path = _path(hit, vertical_range=zone)
+        if live:
             try:
-                if play_out(path, result, batting_json["stadium"], **_live_options(kwargs)):
-                    path["hr"] = path["outcome"] == "home_run"
-            except Exception as e:
-                out["errors"].append(f"live ball (vertical range {i}): {e!r}")
+                _apply_live_ball(path, play_out(hit, **_live_options(body)))
+                path["hr"] = path["outcome"] == LiveBallOutcome.HOME_RUN.value
+            except Exception as e:  # noqa: BLE001 - one bad path mustn't sink the response
+                out["errors"].append(f"live ball (vertical range {zone}): {e!r}")
         out["paths"].append(path)
-
         if out["details"] is None:
-            out["details"] = hit_details(result)
+            out["details"] = hit_details(hit)
 
 
-def compute_random_hits(batting_json, out):
-    n = batting_json.get("generate_random_hits", 0)
+def compute_random_hits(body: dict[str, Any], out: dict[str, Any]) -> None:
+    """Where the hit lands over ``generate_random_hits`` random RNG draws (deduplicated)."""
+    n = body.get("generate_random_hits", 0)
     if not isinstance(n, int) or n <= 0:
         return
-
-    seen = set()
+    try:
+        inputs = build_hit_inputs(**body)
+    except (KeyError, ValueError, TypeError):
+        return
+    draw = random.Random()
+    seen: set[tuple[float, float, float]] = set()
     for _ in range(n):
-        kwargs = copy.deepcopy(batting_json)
-        kwargs.setdefault("rand_1", randint(0, (2**15) - 1))
-        kwargs.setdefault("rand_2", randint(0, (2**15) - 1))
-        kwargs.setdefault("rand_3", randint(0, (2**15) - 1))
-
+        r1, r2, r3 = (int(body.get(f"rand_{i}", draw.randrange(1 << 15))) for i in (1, 2, 3))
         try:
-            points = trajectory_points(simulate_kwargs(**kwargs))
-        except Exception:
+            hit = simulate_hit(replace(inputs, seeds=(r1, r2, r3)))
+        except ValueError:
             continue
-
-        if len(points) == 0:
-            continue
-        final = tuple(points[-1])
-        if final not in seen:
-            seen.add(final)
-            out["random_points"].append(list(final))
+        if hit.landing not in seen:
+            seen.add(hit.landing)
+            out["random_points"].append(list(hit.landing))
 
 
-def compute_batter(batting_json, out):
-    batter_x = batting_json.get("batter_x", 0)
-    handedness = batting_json.get("handedness", 0)
-    batter_id = batting_json.get("batter_id", 0)
+def batter_boxes(character: Character, batter_x: float, hand: Hand) -> dict[str, Any]:
+    """The batter's hit-by-pitch box and the bat's reach, as boxes to draw.
 
-    hbox_batter = get_data.get_hitbox(batter_id)
-
-    batter_width = hbox_batter[0] / 100
-    batter_hitbox_near = hbox_batter[1] / 100
-    batter_hitbox_far = hbox_batter[2] / -100
-
-    batter_offset_x = BATTER_HITBOXES[batter_id]["EasyBattingSpotHorizontal"]
-    batter_offset_z = BATTER_HITBOXES[batter_id]["EasyBattingSpotVertical"]
-
-    if handedness == 1:
-        batter_x *= -1
-        batter_offset_x *= -1
-        batter_hitbox_near *= -1
-        batter_hitbox_far *= -1
-
-    height = 2
-    slight_offset = 0.001
-
-    # draw_cube semantics: box centered at position + offset, dims = |scale|
-    boxes = []
-    for p in [batter_hitbox_near, batter_hitbox_far]:
-        boxes.append({
-            "center": [
-                batter_x + batter_offset_x + p / 2,
-                slight_offset + height / 2,
-                batter_offset_z + batter_width / 2,
-            ],
-            "size": [abs(p), height, abs(batter_width)],
-        })
-
-    bat_boxes = []
-    for p in get_data.get_bat_hitbox(batter_id, 0, handedness):
-        bat_boxes.append({
-            "center": [batter_x + p / 2, 1, 0],
-            "size": [abs(p), 0.1, 0.1],
-        })
-
-    out["batter"] = {
-        "name": get_data.get_name(batter_id),
-        "boxes": boxes,
-        "bat_boxes": bat_boxes,
-        "label_pos": [batter_x + batter_offset_x, slight_offset, batter_offset_z],
+    From pyrio's character attributes: the hit-by-pitch box placed at the
+    batter's offset from the bat, and the bat's reach either side of
+    ``batter_x``. Mirrored for a left-handed batter.
+    """
+    a = character.attributes
+    near, far = a.hit_by_pitch_plate_side, -a.hit_by_pitch_far_side
+    offset_x, offset_z = a.bat_offset
+    reach = a.bat_reach
+    if hand is Hand.LEFT:
+        batter_x, offset_x, near, far = -batter_x, -offset_x, -near, -far
+        reach = (-reach[0], -reach[1])
+    height, lift = 2.0, 0.001
+    depth = a.hit_by_pitch_depth
+    return {
+        "name": character.label,
+        "boxes": [
+            {
+                "center": [batter_x + offset_x + p / 2, lift + height / 2, offset_z + depth / 2],
+                "size": [abs(p), height, abs(depth)],
+            }
+            for p in (near, far)
+        ],
+        "bat_boxes": [
+            {"center": [batter_x + p / 2, 1, 0], "size": [abs(p), 0.1, 0.1]} for p in reach
+        ],
+        "label_pos": [batter_x + offset_x, lift, offset_z],
     }
 
 
-def compute_fielders(batting_json, out):
-    positions = batting_json.get("choose_fielder", None)
+def compute_batter(body: dict[str, Any], out: dict[str, Any]) -> None:
+    out["batter"] = batter_boxes(
+        Character(int(body.get("batter_id", 0))),
+        float(body.get("batter_x", 0.0)),
+        Hand(int(body.get("handedness", 0))),
+    )
+
+
+# The fielder-reach estimate is the visualizer's model, not the game's: the
+# jogging speed, dive range, start and lockout are the game's (from pyrio),
+# the sprint and sliding-catch factors and the dive window are estimates.
+_SPRINT = 1.4
+_SLIDING_CATCH_BONUS = 1.2
+_DIVE_FRAMES = 45
+_SLIDING_DIVE_FRAMES = 60
+_LINE_DRIVE_HEIGHT = 2.5
+_LINE_DRIVE_HEIGHT_DK = 2.78
+_OUTFIELD = (Position.LEFT_FIELD, Position.CENTER_FIELD, Position.RIGHT_FIELD)
+
+
+def fielder_reach(
+    character: Character, position: Position, hangtime: int, dive_type: str = "popfly"
+) -> dict[str, Any]:
+    """How far a fielder can get to in ``hangtime`` frames, running and diving.
+
+    The radii are half the distances, as the visualizer has always drawn them.
+    """
+    a = character.attributes
+    sliding = Ability.SLIDING_CATCH in a.abilities
+    dive_frames = _SLIDING_DIVE_FRAMES if sliding else _DIVE_FRAMES
+    per_frame = a.jogging_speed * _SPRINT
+    control = max(hangtime - FIELDER_LOCKOUT_FRAMES[position], 0)
+    running = control * per_frame
+    diving = (
+        max(control - dive_frames, 0) * per_frame
+        + a.dive_range
+        + min(control, dive_frames) * per_frame * (_SLIDING_CATCH_BONUS if sliding else 1.0)
+    )
+    if dive_type == "linedrive" and position not in _OUTFIELD:
+        height = _LINE_DRIVE_HEIGHT_DK if character is Character.DK else _LINE_DRIVE_HEIGHT
+    else:
+        height = 0.01
+    x, _, z = FIELDER_START_LOCATIONS[position]
+    return {
+        "position": position.id,
+        "position_name": position.label,
+        "name": character.label,
+        "coords": [x, 0.5, z],
+        "running_radius": running / 2,
+        "dive_radius": diving / 2,
+        "line_height": height,
+    }
+
+
+def compute_fielders(body: dict[str, Any], out: dict[str, Any]) -> None:
+    positions = body.get("choose_fielder")
     if positions is None:
         return
     if isinstance(positions, int):
         positions = [positions]
-
-    fielder_id = batting_json.get("fielder_id", 0)
-    dive_type = batting_json.get("dive_type", "popfly")
-    ball_hangtime = batting_json.get("hangtime", 100)
-
-    for fielder_pos in positions:
+    character = Character(int(body.get("fielder_id", 0)))
+    for position in positions:
         try:
-            coords = FIELDER_STARTING_COORDINATES[fielder_pos]
-
-            sliding_catch_mult = 1 if FIELDER_SLIDINGCATCH_ABILITY[fielder_id] == 0 else 1.2
-            dive_frame_upper = 45 if FIELDER_SLIDINGCATCH_ABILITY[fielder_id] == 0 else 60
-
-            jogging_speed = FIELDER_JOGGING_SPEED[fielder_id]
-            sprint_mult = 1.4
-            dive_range = FIELDER_DIVE_RANGE[fielder_id]
-
-            fielder_control_frames = max(ball_hangtime - FIELDER_LOCKOUT_BYPOSITION[fielder_pos], 0)
-
-            running_distance = fielder_control_frames * jogging_speed * sprint_mult
-            dive_max_distance = (
-                max(fielder_control_frames - dive_frame_upper, 0) * jogging_speed * sprint_mult
-                + dive_range
-                + min(fielder_control_frames, dive_frame_upper) * jogging_speed * sprint_mult * sliding_catch_mult
+            out["fielders"].append(
+                fielder_reach(
+                    character,
+                    Position(int(position)),
+                    int(body.get("hangtime", 100)),
+                    body.get("dive_type", "popfly"),
+                )
             )
-
-            if dive_type == "popfly" or fielder_pos > 5:
-                line_height = 0.01
-            elif dive_type == "linedrive":
-                line_height = 2.78 if fielder_id == 2 else 2.5
-
-            out["fielders"].append({
-                "position": fielder_pos,
-                "position_name": POSITION_NAMES[fielder_pos],
-                "name": get_data.get_name(fielder_id),
-                "coords": [coords[0], 0.5, coords[1]],
-                "running_radius": running_distance / 2,
-                "dive_radius": dive_max_distance / 2,
-                "line_height": line_height,
-            })
-        except Exception as e:
-            out["errors"].append(f"fielder {fielder_pos}: {e!r}")
+        except (KeyError, ValueError, TypeError) as e:
+            out["errors"].append(f"fielder {position}: {e}")
 
 
-def simulate(batting_json):
-    """Run the batting calc for one request body and return the front-end contract.
-
-    Returns ``{paths, random_points, fielders, batter, details, errors}``.
-    Never raises for per-component failures — they are collected in ``errors``.
-    """
-    out = {
+def _empty_response(**extra: Any) -> dict[str, Any]:
+    return {
         "paths": [],
         "random_points": [],
         "fielders": [],
         "batter": None,
         "details": None,
         "errors": [],
+        **extra,
     }
-    compute_paths(batting_json, out)
-    compute_random_hits(batting_json, out)
+
+
+def simulate(body: dict[str, Any]) -> dict[str, Any]:
+    """One request body to the front end's contract.
+
+    Returns ``{paths, random_points, fielders, batter, details, errors}``.
+    Never raises for one component's failure; those are collected in ``errors``.
+    """
+    out = _empty_response()
+    compute_paths(body, out)
+    compute_random_hits(body, out)
     try:
-        compute_batter(batting_json, out)
-    except Exception as e:
-        out["errors"].append(f"batter: {e!r}")
-    compute_fielders(batting_json, out)
+        compute_batter(body, out)
+    except (KeyError, ValueError, TypeError) as e:
+        out["errors"].append(f"batter: {e}")
+    compute_fielders(body, out)
     return out
 
 
-# ------------------------------------------------------------- stat-file events
-# Load a decoded Rio stat file, list its (filterable) contact events, and replay
-# a chosen one through the same engine. Replays use the event's recorded
-# RNG/charge/contact, so they reproduce the actual hit rather than a what-if.
+# ------------------------------------------------------------------ stat files
+# A stat file is read once with pyrio.read_game, and each contact simulated
+# once from its recorded RNG. Replays are those contacts played out to how the
+# stat file says the play ended: a catch, a fielder picking it up, the stands.
 
-# Result-category filters -> EventSearch event-number sets. "hit" is any hit;
-# the base-count variants come from hitResultEvents(n).
-_RESULT_FILTERS = {
-    "hit": lambda es: es.hitResultEvents(0),
-    "single": lambda es: es.hitResultEvents(1),
-    "double": lambda es: es.hitResultEvents(2),
-    "triple": lambda es: es.hitResultEvents(3),
-    "homerun": lambda es: es.hitResultEvents(4),
-    "out": lambda es: es.outResultEvents(),
-    "caught": lambda es: es.caughtResultEvents() | es.caughtLineDriveResultsEvents(),
-    "five_star_dinger": lambda es: es.fiveStarDingerEvents(),
-    "star_pitch": lambda es: es.starPitchEvents(),
+
+@dataclass(frozen=True)
+class LoadedGame:
+    """A stat file, read, with every contact the engine can replay."""
+
+    game: pyrio.Game
+    contacts: dict[int, ContactRecord]
+    """Keyed by event number."""
+
+
+def parse_stat(stat_json: dict[str, Any]) -> LoadedGame:
+    """Read a stat file (encoded or decoded, any client version)."""
+    game = pyrio.read_game(stat_json)
+    return LoadedGame(game=game, contacts={c.event_number: c for c in simulate_contacts(game)})
+
+
+_HITS = {
+    "single": AtBatResult.SINGLE,
+    "double": AtBatResult.DOUBLE,
+    "triple": AtBatResult.TRIPLE,
+    "homerun": AtBatResult.HOME_RUN,
 }
-
-# Swing types the engine can replay (bunts / no-swing are unsupported).
-_SIMULATABLE_SWINGS = {"Slap", "Charge", "Star"}
-
-
-def parse_stat(stat_json):
-    """Build a StatObj from a decoded stat-file dict."""
-    return StatObj(stat_json)
+_CAUGHT = (AtBatResult.CAUGHT, AtBatResult.CAUGHT_LINE_DRIVE)
+_RESULT_FILTERS = ("hit", *_HITS, "out", "caught", "five_star_dinger", "star_pitch")
 
 
-def _active_tags(stat):
-    if rio_tags is None:
-        return frozenset()
-    try:
-        return rio_tags.active_tags_for_stat(stat)
-    except Exception:
-        return frozenset()
+def _matches_result(record: ContactRecord, result: str) -> bool:
+    if result == "hit":
+        return record.is_hit
+    if result in _HITS:
+        return record.result is _HITS[result]
+    if result == "out":
+        return record.result.is_out
+    if result == "caught":
+        return record.result in _CAUGHT
+    if result == "five_star_dinger":
+        return record.contact.moonshot is MoonshotStatus.MOONSHOT
+    if result == "star_pitch":
+        return record.event.pitch is not None and record.event.pitch.is_star
+    return True
 
 
-def _half_label(half):
-    return "Top" if half == 0 else "Bot"
-
-
-def stat_summary(stat):
-    """Game-level metadata plus the option lists a filter UI needs."""
-    batters = {}
-    for i in range(len(stat.events())):
-        ev = EventObj(stat, i)
-        if ev.contact_dict():
-            batters.setdefault(ev.batter(), 0)
-            batters[ev.batter()] += 1
-    stadium = stat.stadium()
+def stat_summary(loaded: LoadedGame) -> dict[str, Any]:
+    """The game, and the option lists a filter UI needs."""
+    game = loaded.game
     return {
-        "stadium": stadium if stadium in list_stadiums() else None,
-        "stadium_raw": stadium,
-        "away": stat.player(0),
-        "home": stat.player(1),
-        "score": [stat.score(0), stat.score(1)],
-        "innings": stat.inningsPlayed(),
-        "batters": sorted(batters),
+        "stadium": game.stadium.label,
+        "stadium_raw": game.stadium.label,
+        "away": game.away.player,
+        "home": game.home.player,
+        "score": [game.away.score, game.home.score],
+        "innings": game.innings_played,
+        "batters": sorted({c.batter.label for c in loaded.contacts.values()}),
         "result_filters": list(_RESULT_FILTERS),
     }
 
 
-def list_stat_events(stat, search, filters=None):
-    """Contact events (newest engine-replayable ones) matching ``filters``.
+def _event_summary(record: ContactRecord) -> dict[str, Any]:
+    event = record.event
+    return {
+        "event_num": event.number,
+        "inning": event.state.inning,
+        "half": "Top" if event.state.batting_side is Side.AWAY else "Bot",
+        "batter": event.batter.label,
+        "pitcher": event.pitcher.label,
+        "result": event.result.label,
+        "rbi": event.rbi,
+        "swing": record.swing.label,
+    }
 
-    ``filters`` keys (all optional): result (one of _RESULT_FILTERS), inning
-    (int), half (0/1), batter (name). Returns lightweight summaries; no
-    simulation is run here."""
+
+def _matching(loaded: LoadedGame, filters: dict[str, Any] | None) -> list[ContactRecord]:
+    """The replayable contacts matching ``filters``: result, inning, half (0/1), batter."""
     filters = filters or {}
-
-    candidates = None  # None = all events
-
-    def _restrict(s):
-        nonlocal candidates
-        candidates = s if candidates is None else (candidates & s)
-
     result = filters.get("result")
-    if result and result in _RESULT_FILTERS:
-        _restrict(_RESULT_FILTERS[result](search))
-
     inning = filters.get("inning")
-    if inning:
-        _restrict(search.inningEvents(int(inning)))
-
-    nums = sorted(candidates) if candidates is not None else range(len(stat.events()))
-
     half = filters.get("half")
     batter = filters.get("batter")
-
-    events = []
-    for n in nums:
-        ev = EventObj(stat, n)
-        if not ev.contact_dict():
-            continue
-        if ev.pitch_dict().get("Type of Swing") not in _SIMULATABLE_SWINGS:
-            continue
-        if half is not None and ev.half_inning() != int(half):
-            continue
-        if batter and ev.batter() != batter:
-            continue
-        events.append({
-            "event_num": ev.event_num(),
-            "inning": ev.inning(),
-            "half": _half_label(ev.half_inning()),
-            "batter": ev.batter(),
-            "pitcher": ev.pitcher(),
-            "result": ev.result_of_AB(),
-            "rbi": ev.rbi(),
-            "swing": ev.pitch_dict().get("Type of Swing"),
-        })
-    return events
+    side = None if half is None else (Side.AWAY if int(half) == 0 else Side.HOME)
+    return [
+        c
+        for c in loaded.contacts.values()
+        if (not result or _matches_result(c, result))
+        and (not inning or c.inning == int(inning))
+        and (side is None or c.batting_side is side)
+        and (not batter or c.batter.label == batter)
+    ]
 
 
-def _play_out_event(path, result, ev, inp, stadium_name):
-    """play_out() for a recorded event, using what the stat file knows about
-    how the play ended: a ball caught in the air stops at the catch, and a ball
-    fielded off the ground stops where the first fielder picked it up."""
-    contact = ev.contact_dict() or {}
-    secondary = str(contact.get("Contact Result - Secondary", ""))
-    fielder = contact.get("First Fielder") or {}
-    landing = [contact.get(f"Ball Landing Position - {ax}") for ax in "XYZ"]
-    if "caught" in secondary.lower() and all(isinstance(v, (int, float)) for v in landing):
-        # The recorded landing of a catch is the ball's position at the glove.
-        pts = path["points"]
-        cut = min(range(len(pts)), key=lambda i: sum((pts[i][k] - landing[k]) ** 2 for k in range(3)))
-        path["points"] = pts[:cut + 1]
-        path["land_frame"] = None
-        path["events"] = [{"frame": cut, "type": "caught", "pos": pts[cut]}]
-        path["outcome"] = "caught"
-        path["final"] = pts[cut]
-        return
-    path["hr"] = "HR" in str(ev.result_of_AB())
-    options = {"seed": _hit_seed(inp)}
-    fx, fz = fielder.get("Fielder Position - X"), fielder.get("Fielder Position - Z")
-    if isinstance(fx, (int, float)) and isinstance(fz, (int, float)):
-        options["stop_at"] = [fx, fz]
-    play_out(path, result, stadium_name, **options)
+def list_stat_events(
+    loaded: LoadedGame, filters: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """The replayable contacts matching ``filters``, summarised for a list. Simulates nothing."""
+    return [_event_summary(c) for c in _matching(loaded, filters)]
 
 
-def simulate_stat_event(stat, event_num):
-    """Replay one stat-file event through the engine, returned in the same shape
-    as ``simulate()`` so the renderer can draw it unchanged."""
-    out = {
-        "paths": [],
-        "random_points": [],
-        "fielders": [],
-        "batter": None,
-        "details": None,
-        "errors": [],
-        "stadium": None,
-        "meta": None,
-    }
-    ev = EventObj(stat, int(event_num))
-    stadium = stat.stadium()
-    out["stadium"] = stadium if stadium in list_stadiums() else None
-
+def _replay_path(record: ContactRecord, out: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    path = _path(record.hit, vertical_range=None, **extra)
     try:
-        inp = hit_sim._inputs_from_event(ev, _active_tags(stat))
-        result = simulate_hit(inp)
-    except Exception as e:
-        out["errors"].append(f"event {event_num}: {e!r}")
+        _apply_live_ball(path, record.play_out())
+        if path["outcome"] != LiveBallOutcome.CAUGHT.value:
+            path["hr"] = record.result is AtBatResult.HOME_RUN
+    except Exception as e:  # noqa: BLE001 - one bad path mustn't sink the response
+        out["errors"].append(f"live ball (event {record.event_number}): {e!r}")
+    return path
+
+
+def _replay_batter(record: ContactRecord) -> dict[str, Any]:
+    inputs = record.hit.inputs
+    return batter_boxes(inputs.batter, inputs.batter_x, inputs.hand)
+
+
+def simulate_stat_event(loaded: LoadedGame, event_num: int) -> dict[str, Any]:
+    """Replay one stat-file contact, in the same shape as ``simulate()``."""
+    out = _empty_response(stadium=loaded.game.stadium.label, meta=None)
+    record = loaded.contacts.get(int(event_num))
+    if record is None:
+        out["errors"].append(f"event {event_num}: no contact the engine can replay")
         return out
-
-    points = trajectory_points(result)
-    if points:
-        path = {
-            "points": points,
-            "final": points[-1],
-            "max_height_point": max(points, key=lambda p: p[1]),
-            "vertical_range": None,
-        }
-        try:
-            _play_out_event(path, result, ev, inp, out["stadium"])
-        except Exception as e:
-            out["errors"].append(f"live ball: {e!r}")
-        out["paths"].append(path)
-    out["details"] = hit_details(result)
-
-    batter_id = CHARACTERNAME_TO_ID.get(ev.batter())
-    if batter_id is not None:
-        try:
-            compute_batter(
-                {"batter_x": inp.pos_x, "handedness": inp.batter_hand, "batter_id": batter_id},
-                out,
-            )
-        except Exception as e:
-            out["errors"].append(f"batter: {e!r}")
-
-    out["meta"] = {
-        "event_num": ev.event_num(),
-        "inning": ev.inning(),
-        "half": _half_label(ev.half_inning()),
-        "batter": ev.batter(),
-        "pitcher": ev.pitcher(),
-        "result": ev.result_of_AB(),
-        "rbi": ev.rbi(),
-        "swing": ev.pitch_dict().get("Type of Swing"),
-    }
+    out["paths"].append(_replay_path(record, out))
+    out["details"] = hit_details(record.hit)
+    out["batter"] = _replay_batter(record)
+    out["meta"] = _event_summary(record)
     return out
 
 
-def simulate_stat_events(stat, search, filters=None):
-    """Replay EVERY event matching ``filters`` and return them together, one path
-    per event, in the same shape as ``simulate()`` (so the renderer draws them all
-    at once). Each path carries a ``label`` (batter + result) for reference."""
-    out = {
-        "paths": [],
-        "random_points": [],
-        "fielders": [],
-        "batter": None,
-        "details": None,
-        "errors": [],
-        "stadium": None,
-        "meta": None,
-    }
-    stadium = stat.stadium()
-    out["stadium"] = stadium if stadium in list_stadiums() else None
-
-    summaries = list_stat_events(stat, search, filters)
-    tags = _active_tags(stat)
-    first_inp = None
-    for s in summaries:
-        ev = EventObj(stat, s["event_num"])
-        try:
-            inp = hit_sim._inputs_from_event(ev, tags)
-            result = simulate_hit(inp)
-        except Exception as e:
-            out["errors"].append(f"event {s['event_num']}: {e!r}")
-            continue
-        points = trajectory_points(result)
-        if not points:
-            continue
-        if first_inp is None:
-            first_inp = inp
-        path = {
-            "points": points,
-            "final": points[-1],
-            "max_height_point": max(points, key=lambda p: p[1]),
-            "vertical_range": None,
-            "label": f"{s['batter']} · {s['result']}",
-        }
-        try:
-            _play_out_event(path, result, ev, inp, out["stadium"])
-        except Exception as e:
-            out["errors"].append(f"live ball (event {s['event_num']}): {e!r}")
-        out["paths"].append(path)
-
-    # When the filter is pinned to one batter, draw a representative batter box.
-    batter = (filters or {}).get("batter")
-    if batter and first_inp is not None:
-        batter_id = CHARACTERNAME_TO_ID.get(batter)
-        if batter_id is not None:
-            try:
-                compute_batter(
-                    {"batter_x": first_inp.pos_x, "handedness": first_inp.batter_hand,
-                     "batter_id": batter_id},
-                    out,
-                )
-            except Exception as e:
-                out["errors"].append(f"batter: {e!r}")
-
+def simulate_stat_events(
+    loaded: LoadedGame, filters: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Replay every contact matching ``filters`` together, one labelled path each."""
+    out = _empty_response(stadium=loaded.game.stadium.label, meta=None)
+    matched = _matching(loaded, filters)
+    for record in matched:
+        out["paths"].append(_replay_path(record, out, label=f"{record.batter} · {record.result}"))
+    # Pinned to one batter: draw a representative batter box.
+    if (filters or {}).get("batter") and matched:
+        out["batter"] = _replay_batter(matched[0])
     out["meta"] = {"matched": len(out["paths"]), "filters": filters or {}}
     return out
 
 
-def list_stadiums():
-    return sorted(p.stem for p in STADIUM_DIR.glob("*.json"))
+# ------------------------------------------------------------------ reference data
 
 
-def stadium_path(name):
-    """Return the Path to a stadium JSON, or None if the name is unknown."""
-    if name not in list_stadiums():
+def list_stadiums() -> list[str]:
+    return sorted(s.label for s in Stadium if (STADIUM_DIR / f"{s.label}.json").is_file())
+
+
+def load_stadium(name: str) -> dict[str, Any] | None:
+    """A stadium's collision mesh plus its rendering extras, or None if the name is unknown."""
+    stadium = _stadium(name)
+    if stadium is None or stadium.label not in list_stadiums():
         return None
-    return STADIUM_DIR / f"{name}.json"
-
-
-def load_stadium(name):
-    """Return a stadium's parsed JSON, or None if the name is unknown.
-
-    The collision triangles come from data/stadiums; anything in data/extras
-    for the same park rides along under its own key (see EXTRAS_DIR)."""
-    p = stadium_path(name)
-    if not p:
-        return None
-    stadium = json.loads(p.read_text())
+    payload: dict[str, Any] = json.loads((STADIUM_DIR / f"{stadium.label}.json").read_text())
     for key, suffix in _EXTRAS:
-        extra = EXTRAS_DIR / f"{name}.{suffix}.json"
+        extra = EXTRAS_DIR / f"{stadium.label}.{suffix}.json"
         if extra.is_file():
-            stadium[key] = json.loads(extra.read_text())
-    return stadium
+            payload[key] = json.loads(extra.read_text())
+    return payload
 
 
-def list_characters():
-    return sorted(
-        ({"id": cid, "name": name}
-         for name, cid in CHARACTERNAME_TO_ID.items()
-         if isinstance(cid, int) and isinstance(name, str)),
-        key=lambda c: c["id"],
-    )
+def list_characters() -> list[dict[str, Any]]:
+    return [{"id": c.id, "name": c.label} for c in sorted(Character)]
