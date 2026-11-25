@@ -706,7 +706,7 @@ export class HitRenderer {
     const positions = [], colors = [];
     const edgePositions = [], edgeColors = [];
     const pushTri = (pa, pb, pc, collisionType) => {
-      // stadium data is y-down; flip to y-up like the pygame renderer does
+      // stadium data is y-down; flip to y-up
       const tri = [pa, pb, pc].map(p => [p.X, -p.Y, p.Z]);
       const c = debugColor(collisionType);
       const e = contrastColor(c);

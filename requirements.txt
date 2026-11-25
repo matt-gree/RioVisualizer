@@ -1,9 +1,9 @@
-# The desktop app (main.py). The web server (web_server.py) needs only pyrio.
-pygame
-pyopengl
-pysimplegui
-numpy
-
+# Nothing to install: web_server.py needs only the standard library and pyrio.
+#
 # pyrio is the submodule: `git submodule update --init`. It needs only the
 # standard library, and rio_visualizer puts it on the path, so there's nothing
 # to install for it; `pip install -e ./pyrio` works too.
+#
+# tools/bake_paint.py, tools/build_parks.py and tools/trace_fields.py, which
+# rebuild the stadium paint and park extras, need numpy, scipy, pillow and
+# contourpy.

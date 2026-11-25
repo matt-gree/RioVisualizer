@@ -1,6 +1,6 @@
 """RioVisualizer's simulation surface, on pyrio.
 
-The Three.js front end, the desktop app and PRSH all come through here. This
+The web server and the Three.js front end come through here. This
 module does two jobs and only two:
 
 - translate the front end's request schema (numeric ids, ``hit_type``,
@@ -11,7 +11,7 @@ module does two jobs and only two:
 
 Every game rule (the hit, the live ball, character data, fielder starts and
 lockouts, stat-file decoding) is pyrio's. Standard library and pyrio only: no
-pygame, no network. Paths are package-relative, so the working directory
+network. Paths are package-relative, so the working directory
 doesn't matter.
 """
 
@@ -140,11 +140,6 @@ def build_hit_inputs(**kwargs: Any) -> HitInputs:
             power=kwargs.get("override_power"),
         ),
     )
-
-
-def simulate_kwargs(**kwargs: Any) -> HitResult:
-    """One what-if hit from the front end's request keys. Raises ValueError on a miss."""
-    return simulate_hit(build_hit_inputs(**kwargs))
 
 
 def _stadium(name: object) -> Stadium | None:
