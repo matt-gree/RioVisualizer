@@ -60,3 +60,9 @@ hangtime : int, default 100, (the time until the ball lands for the purposes of 
 
 stadium_path : string (path from exe to new stadium, will be remembered if there's no path or illegal path)
 
+stadium : string (park to play the ball out in: bounces, the roll, walls and hazards. The web tool sends the selected stadium)
+live_ball : bool, default true (false stops every path at the first ground contact, as before)
+hazards : bool, default true (false plays the park with its hazards removed)
+hazard_seed : int (the dice for hazard rolls the game makes itself: tornado spin, plant spit heading, Thwomp fall speed, "?" blocks. Defaults to a value derived from rand_1..3)
+mystery_blocks : string, "brick" "used" "note" (Peach Garden: force what the "?" blocks and bricks really are)
+star_plants : bool (Yoshi Park: force the Piranha Plants to be star plants, or not)

@@ -4,10 +4,14 @@
     python3 web_server.py              # in another terminal
     python3 render_stadiums.py         # every park
     python3 render_stadiums.py "Mario Stadium" "Toy Field"
+    python3 render_stadiums.py --colours   # the colours-only look as well
 
 Writes web/renders/<stem>.webp (the park), <stem>-glow.png (its light-emitting
 parts, for pulsing over the still) and manifest.json (image size plus the
-projection matrix that maps stadium coordinates onto the picture). Re-run it
+projection matrix that maps stadium coordinates onto the picture). With
+--colours it also writes <stem>-colours.webp and <stem>-colours-glow.png, the
+same view in the colours look, and lists them under "colours" in the
+manifest. Re-run it
 whenever web/stadium.js, web/renderer.js or web/themes.js changes. ProjectRio-frontend uses the
 same stills for its draft-room lineup field.
 
@@ -80,8 +84,8 @@ def dump_dom(url: str, timeout: float = 180.0) -> str:
         return text
 
 
-def render_one(name: str) -> dict:
-    url = f"{BASE}/render.html?stadium={quote(name)}"
+def render_one(name: str, paint: bool = True) -> dict:
+    url = f"{BASE}/render.html?stadium={quote(name)}" + ("" if paint else "&paint=0")
     page = dump_dom(url)
     match = re.search(r'<pre id="rio-render"[^>]*>([\s\S]*?)</pre>', page)
     if not match:
@@ -92,7 +96,7 @@ def render_one(name: str) -> dict:
     def decode(data_url: str) -> bytes:
         return base64.b64decode(data_url.split(",", 1)[1])
 
-    base = stem(name)
+    base = stem(name) + ("" if paint else "-colours")
     (OUT_DIR / f"{base}.webp").write_bytes(decode(result["scene"]))
     (OUT_DIR / f"{base}-glow.png").write_bytes(decode(result["glow"]))
     return {
@@ -105,7 +109,9 @@ def render_one(name: str) -> dict:
 
 
 def main() -> int:
-    names = sys.argv[1:] or api.list_stadiums()
+    args = [a for a in sys.argv[1:] if a != "--colours"]
+    colours = "--colours" in sys.argv[1:]
+    names = args or api.list_stadiums()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     manifest_path = OUT_DIR / "manifest.json"
     try:
@@ -118,7 +124,11 @@ def main() -> int:
         started = time.monotonic()
         print(f"{name}… ", end="", flush=True)
         try:
-            manifest["stadiums"][name] = render_one(name)
+            entry = render_one(name)
+            if colours:
+                flat = render_one(name, paint=False)
+                entry["colours"] = {"scene": flat["scene"], "glow": flat["glow"]}
+            manifest["stadiums"][name] = entry
             manifest["rendered_at"] = datetime.now(timezone.utc).isoformat()
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
             print(f"done in {time.monotonic() - started:.1f}s")

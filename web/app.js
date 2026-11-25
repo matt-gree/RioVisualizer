@@ -25,6 +25,7 @@ const jsonPre = document.getElementById('jsonPre');
 let viewModeState = 'stream';
 let cinematicPreview = false;
 let nightMode = false;
+let paintMode = true;
 let currentParams = {};
 let renderer = makeRenderer();
 
@@ -37,6 +38,7 @@ function makeRenderer() {
     fixedCam: cinematicPreview,
     viewMode: viewModeState,
     night: nightMode,
+    paint: paintMode,
   });
 }
 
@@ -63,7 +65,8 @@ async function simulate(params) {
   const resp = await fetch('/api/simulate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    // naming the park lets the server play the ball out in it (bounces, walls, hazards)
+    body: JSON.stringify({ ...params, stadium: stadiumSelect.value }),
   });
   const sim = await resp.json();
   if (seq !== simSeq) return; // stale response
@@ -98,7 +101,10 @@ async function loadStadium(name) {
   renderer.setStadium(name, await resp.json());
   syncNightButton();
 }
-stadiumSelect.addEventListener('change', () => loadStadium(stadiumSelect.value));
+stadiumSelect.addEventListener('change', async () => {
+  await loadStadium(stadiumSelect.value);
+  simulate(currentParams);   // the same hit plays out differently in each park
+});
 
 // Night: the park after dark, for parks whose theme has a night look.
 const nightBtn = document.getElementById('night');
@@ -107,6 +113,14 @@ function syncNightButton() {
   nightBtn.disabled = !available;
   nightBtn.classList.toggle('on', nightMode && available);
 }
+// Paint: the parks in their baked picture of the real field (on) or in flat colours only (off).
+const paintBtn = document.getElementById('paint');
+paintBtn.addEventListener('click', () => {
+  paintMode = !paintMode;
+  paintBtn.classList.toggle('on', paintMode);
+  renderer.setPaint(paintMode);
+});
+
 nightBtn.addEventListener('click', () => {
   nightMode = !nightMode;
   syncNightButton();

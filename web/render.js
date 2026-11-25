@@ -11,6 +11,7 @@
 // x-flip) so anything can be pinned to the picture.
 //
 // Query: stadium=<name>  w=1400 h=1050  live=1 (keep animating, no output)
+//        paint=0 (the colours look)  night=0 (the day theme)
 //        cx cy cz tx ty tz fov (camera overrides while tuning)  shadows=0
 
 import * as THREE from 'three';
@@ -39,7 +40,8 @@ async function main() {
   viewport.style.height = `${height}px`;
   const hr = new HitRenderer({
     viewport, labels: document.getElementById('labels'),
-    orbit: false, autoRender: false, shadows, night: hasNight(stadiumName),
+    orbit: false, autoRender: false, shadows, night: hasNight(stadiumName) && params.get('night') !== '0',
+    paint: params.get('paint') !== '0',
   });
   hr.renderer.setPixelRatio(1);
   hr.renderer.setSize(width, height, false);
@@ -67,6 +69,7 @@ async function main() {
   hr.setStadium(stadiumName, json);
   hr.world.updateMatrixWorld(true);
   const built = hr._stadiumBuild;
+  await built.ready;
 
   if (live) {
     const animate = () => {
