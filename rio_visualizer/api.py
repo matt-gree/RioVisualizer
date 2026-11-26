@@ -114,29 +114,29 @@ def build_hit_inputs(**kwargs: Any) -> HitInputs:
     return HitInputs(
         batter=Character(int(kwargs.get("batter_id", 0))),
         pitcher=Character(int(kwargs.get("pitcher_id", 0))),
-        pitch=pitch,
-        charge=charge,
+        pitch_type=pitch,
+        charge_type=charge,
         swing=swing,
-        hand=Hand(int(kwargs.get("handedness", 0))),
-        stick=stick,
+        batting_hand=Hand(int(kwargs.get("handedness", 0))),
+        input_direction=stick,
         batter_x=float(kwargs.get("batter_x", 0.0)),
         ball_x=float(kwargs.get("ball_x", 0.0)),
         ball_z=float(kwargs.get("ball_z", 0.0)),
-        charge_up=float(kwargs.get("charge_up", 0.0)),
-        charge_down=float(kwargs.get("charge_down", 0.0)),
-        contact_frame=int(kwargs.get("frame", 2)),
-        chem_links_on_base=int(kwargs.get("chem", 0)),
+        charge_power_up=float(kwargs.get("charge_up", 0.0)),
+        charge_power_down=float(kwargs.get("charge_down", 0.0)),
+        swing_frame=int(kwargs.get("frame", 2)),
+        chemistry_links_on_base=int(kwargs.get("chem", 0)),
         stars=int(kwargs.get("num_stars", 4)),
         is_captain=bool(kwargs.get("is_batter_captain", False)),
         batter_is_superstar=starred,
         pitcher_is_superstar=starred,
         is_easy_batting=bool(kwargs.get("easy_batting", False)),
         stadium=_stadium(kwargs.get("stadium")) or Stadium.MARIO_STADIUM,
-        seeds=(r1, r2, r3),
+        rng=(r1, r2, r3),
         overrides=HitOverrides(
             vertical_zone=kwargs.get("override_vertical_range"),
-            vertical_angle_raw=kwargs.get("override_vertical_angle"),
-            horizontal_angle_raw=kwargs.get("override_horizontal_angle"),
+            vertical_angle=kwargs.get("override_vertical_angle"),
+            horizontal_angle=kwargs.get("override_horizontal_angle"),
             power=kwargs.get("override_power"),
         ),
     )
@@ -163,20 +163,20 @@ def hit_details(result: HitResult) -> dict[str, Any]:
             "Absolute": result.contact_absolute,
         },
         "Ball": {
-            "HorizontalAngle": result.horizontal_angle_raw,
-            "VerticalAngle": result.vertical_angle_raw,
+            "HorizontalAngle": result.horizontal_angle,
+            "VerticalAngle": result.vertical_angle,
             "HorizontalAngleDeg": result.horizontal_angle_deg,
             "VerticalAngleDeg": result.vertical_angle_deg,
             "Power": result.power,
-            "Velocity": list(result.velocity_per_frame),
-            "Acceleration": list(result.acceleration_per_frame),
+            "Velocity": list(result.velocity),
+            "Acceleration": list(result.acceleration),
             "BallEnergy": result.ball_energy,
             "StarSwing": None if result.star_swing is None else result.star_swing.label,
             "Moonshot": result.moonshot.label,
         },
         "Flight": {
             "Frames": result.hang_frames,
-            "Landing": list(result.landing),
+            "Landing": list(result.landing_location),
             "Distance": result.distance,
         },
     }
@@ -314,12 +314,12 @@ def compute_random_hits(body: dict[str, Any], out: dict[str, Any]) -> None:
     for _ in range(n):
         r1, r2, r3 = (int(body.get(f"rand_{i}", draw.randrange(1 << 15))) for i in (1, 2, 3))
         try:
-            hit = simulate_hit(replace(inputs, seeds=(r1, r2, r3)))
+            hit = simulate_hit(replace(inputs, rng=(r1, r2, r3)))
         except ValueError:
             continue
-        if hit.landing not in seen:
-            seen.add(hit.landing)
-            out["random_points"].append(list(hit.landing))
+        if hit.landing_location not in seen:
+            seen.add(hit.landing_location)
+            out["random_points"].append(list(hit.landing_location))
 
 
 def batter_boxes(character: Character, batter_x: float, hand: Hand) -> dict[str, Any]:
@@ -572,7 +572,7 @@ def _replay_path(record: ContactRecord, out: dict[str, Any], **extra: Any) -> di
 
 def _replay_batter(record: ContactRecord) -> dict[str, Any]:
     inputs = record.hit.inputs
-    return batter_boxes(inputs.batter, inputs.batter_x, inputs.hand)
+    return batter_boxes(inputs.batter, inputs.batter_x, inputs.batting_hand)
 
 
 def simulate_stat_event(loaded: LoadedGame, event_num: int) -> dict[str, Any]:
