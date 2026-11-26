@@ -25,7 +25,6 @@ from typing import Any
 
 import pyrio
 from pyrio import (
-    Ability,
     AtBatResult,
     Character,
     ChargeType,
@@ -38,7 +37,7 @@ from pyrio import (
     Stadium,
     SwingType,
 )
-from pyrio.geometry import FIELDER_LOCKOUT_FRAMES, FIELDER_START_LOCATIONS
+from pyrio.geometry import fielder_reach as pyrio_fielder_reach
 from pyrio.sim import (
     ContactRecord,
     HitInputs,
@@ -362,13 +361,7 @@ def compute_batter(body: dict[str, Any], out: dict[str, Any]) -> None:
     )
 
 
-# The fielder-reach estimate is the visualizer's model, not the game's: the
-# jogging speed, dive range, start and lockout are the game's (from pyrio),
-# the sprint and sliding-catch factors and the dive window are estimates.
-_SPRINT = 1.4
-_SLIDING_CATCH_BONUS = 1.2
-_DIVE_FRAMES = 45
-_SLIDING_DIVE_FRAMES = 60
+# How high a line drive is still catchable, for the infield reach cylinders.
 _LINE_DRIVE_HEIGHT = 2.5
 _LINE_DRIVE_HEIGHT_DK = 2.78
 _OUTFIELD = (Position.LEFT_FIELD, Position.CENTER_FIELD, Position.RIGHT_FIELD)
@@ -379,31 +372,23 @@ def fielder_reach(
 ) -> dict[str, Any]:
     """How far a fielder can get to in ``hangtime`` frames, running and diving.
 
-    The radii are half the distances, as the visualizer has always drawn them.
+    pyrio's ``fielder_reach``: the lockout, the run up to speed and the sprint,
+    then the dive (longer with Sliding Catch). The radii are those distances
+    from the fielder's starting spot.
     """
-    a = character.attributes
-    sliding = Ability.SLIDING_CATCH in a.abilities
-    dive_frames = _SLIDING_DIVE_FRAMES if sliding else _DIVE_FRAMES
-    per_frame = a.jogging_speed * _SPRINT
-    control = max(hangtime - FIELDER_LOCKOUT_FRAMES[position], 0)
-    running = control * per_frame
-    diving = (
-        max(control - dive_frames, 0) * per_frame
-        + a.dive_range
-        + min(control, dive_frames) * per_frame * (_SLIDING_CATCH_BONUS if sliding else 1.0)
-    )
+    reach = pyrio_fielder_reach(character, position, hangtime)
     if dive_type == "linedrive" and position not in _OUTFIELD:
         height = _LINE_DRIVE_HEIGHT_DK if character is Character.DK else _LINE_DRIVE_HEIGHT
     else:
         height = 0.01
-    x, _, z = FIELDER_START_LOCATIONS[position]
+    x, _, z = reach.start
     return {
         "position": position.id,
         "position_name": position.label,
         "name": character.label,
         "coords": [x, 0.5, z],
-        "running_radius": running / 2,
-        "dive_radius": diving / 2,
+        "running_radius": reach.running,
+        "dive_radius": reach.diving,
         "line_height": height,
     }
 
