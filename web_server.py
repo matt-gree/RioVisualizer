@@ -21,6 +21,9 @@ from rio_visualizer import api
 ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web"
 INSTRUCTIONS = ROOT / "instructions.txt"
+# Dolphin's stat-file folder; /api/stat/file/<name> serves files from here so a
+# page can deep-link a game with ?statfile=<name>.
+STAT_DIR = Path.home() / "Library/Application Support/Project Rio/StatFiles/MarioSuperstarBaseball"
 
 # Loaded stat files, keyed by an id handed back to the client on upload. In-memory
 # only (cleared on restart); fine for the standalone single-user dev server.
@@ -33,6 +36,7 @@ STATIC_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".png": "image/png",
     ".webp": "image/webp",
+    ".svg": "image/svg+xml",
 }
 
 
@@ -46,6 +50,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        # A dev server: never let the browser hold on to a stale module or park.
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -66,10 +72,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/stadium/"):
             name = path[len("/api/stadium/"):]
-            sp = api.stadium_path(name)
-            if sp is None:
+            stadium = api.load_stadium(name)
+            if stadium is None:
                 return self.send_json({"error": "unknown stadium"}, 404)
-            return self.send_payload(sp.read_text(), "application/json; charset=utf-8")
+            return self.send_json(stadium)
+
+        if path.startswith("/api/stat/file/"):
+            target = (STAT_DIR / path[len("/api/stat/file/"):]).resolve()
+            if target.parent != STAT_DIR.resolve() or target.suffix != ".json" or not target.is_file():
+                return self.send_json({"error": "unknown stat file"}, 404)
+            return self.send_payload(target.read_bytes(), "application/json; charset=utf-8")
 
         if path == "/api/instructions":
             return self.send_payload(INSTRUCTIONS.read_text(), "text/plain; charset=utf-8")

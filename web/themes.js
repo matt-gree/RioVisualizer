@@ -1,8 +1,14 @@
 // Stream-view themes. One entry per stadium file stem.
 //
-// Each theme recolors the stadium's collision-type triangles to evoke the real
-// arena (palettes sampled from gameplay screenshots) using only colors, fog,
-// and lighting — no copyrighted assets. Collision types (utils/stadium.py):
+// Each park is drawn from its collision triangles. Where a park has baked
+// paint (stadium JSON "Paint", tools/bake_paint.py) the field and structures
+// wear the colours and markings of the real park, and the theme supplies the
+// sky, light, backdrop and prop colours around it. The colours look (the
+// renderer's `paint: false`) is flat instead: one colour per out-of-play
+// surface (stadium JSON "Colours") and the playing field from the park's
+// vector plan (stadium JSON "Plan", web/parks/<slug>.svg, tools/trace_fields.py).
+// Where a park has neither (or the theme says `paint: false`) the theme's
+// palette colours each collision type:
 //   grass, wall, oob, foulLine, back, dirt, pitWall, pit, rough, water, chomp
 //
 // Palettes are tuned to how each stadium ACTUALLY uses the types
@@ -18,18 +24,30 @@
 // foulMult: brightness multiplier for foul-territory variants of each type
 // moundPanels: { color, radius } — repaint the stadium's grass-typed panel
 //           triangles within `radius` m of the mound center (see Wario Palace)
-// infield:  { mound } — color of the built mound cone (renderer.js _buildInfield)
+// infield:  { mound } — color of the mound cone built for the colours-only look
+//           (renderer.js _buildInfield); a painted park shows its own mound
 // horizon:  ground color past the collision data (concourse, hills, void),
 //           drawn as a huge disc at `horizonY`
 // mow:      mowing-stripe contrast on grass (0–1); `mowCell` is the stripe
 //           width in stadium units
 // lamps:    point lights that cast shadows (towers, torches, spotlights), each
 //           with a soft glow sprite of size `glow` (0 for none). Use decay 1 —
-//           with the physical decay of 2 the numbers get silly.
+//           with the physical decay of 2 the numbers get silly. Only give a
+//           lamp a glow where the park has something for it to sit on: a
+//           glow with no fixture reads as an orb hanging in the sky.
 // stars:    sprinkle stars on the sky
 // exposure: tone-mapping exposure
 // night:    overrides for the park after dark (the Night toggle; the
 //           pre-rendered stills use it when present)
+// hide:     [kinds] — collision kinds the park draws some other way and so leaves
+//           out (DK Jungle's foul poles are beanstalks from hazards.js).
+// paint:    { gain, tint } — how far the baked paint is lifted (the game bakes
+//           its lighting in dark; we light the park ourselves), and a tint.
+//           `paint: false` ignores the bake and uses the palette.
+// props:    colours for the park's hazards and set pieces (hazards.js)
+// backdrop: what lies beyond the park — sea: { color, glow } turns the
+//           horizon disc into water or (glow) lava; ridges: rings of low-poly
+//           peaks; clouds: { count, color, y, radius }
 // decals:   flat colored circles drawn on the floor (positions approximate),
 //           e.g. Toy Field's HIT/COIN/bonus pads. color 'rainbow' uses a
 //           generated radial rainbow texture. No text — colors only.
@@ -52,7 +70,15 @@ export const THEMES = {
     },
     emissive: { water: '#2fb8d8' },
     foulMult: 0.82,
-    horizon: '#5b7f8f',
+    // An island ballpark: the sea all round, palms beyond the wall.
+    horizon: '#5b7f8f', horizonY: -3,
+    backdrop: {
+      sea: { color: '#2f9fd0' },
+      clouds: { count: 16, color: '#ffffff', y: 120, radius: 460, seed: 4 },
+    },
+    props: { trunk: '#9a7a52', leaf: '#3fa23c' },
+    paint: { gain: 1.1 },
+    infield: { mound: 0xc5814e },                    // packed dirt
     mow: 0.08, mowCell: 14,
     exposure: 1.0,
     // The night game: a deep sky, four light towers, the grass lit hot under them.
@@ -68,45 +94,52 @@ export const THEMES = {
         rough: '#36893f', water: '#3fc9d8', chomp: '#e8c84a',
       },
       horizon: '#151c33',
+      backdrop: { sea: { color: '#0d2348' } },
+      paint: { gain: 1.6, tint: '#dfe6ff' },
       stars: true,
       exposure: 1.05,
       lamps: [
-        { x: -84, y: 46, z: 118, color: '#fff1cf', intensity: 120, decay: 1, glow: 9 },
-        { x: 84, y: 46, z: 118, color: '#fff1cf', intensity: 120, decay: 1, glow: 9 },
-        { x: -86, y: 44, z: -26, color: '#fff1cf', intensity: 100, decay: 1, glow: 8 },
-        { x: 86, y: 44, z: -26, color: '#fff1cf', intensity: 100, decay: 1, glow: 8 },
+        { x: -84, y: 46, z: 118, color: '#fff1cf', intensity: 120, decay: 1, glow: 0 },
+        { x: 84, y: 46, z: 118, color: '#fff1cf', intensity: 120, decay: 1, glow: 0 },
+        { x: -86, y: 44, z: -26, color: '#fff1cf', intensity: 100, decay: 1, glow: 0 },
+        { x: 86, y: 44, z: -26, color: '#fff1cf', intensity: 100, decay: 1, glow: 0 },
       ],
     },
   },
 
   'Bowser Castle': {
     label: 'Molten Keep',
-    skyTop: '#171015', skyBottom: '#3a1f16',
-    fog: '#2c1812', fogDensity: 0.002,
-    hemi: { sky: '#8c88a8', ground: '#2a1a20', intensity: 1.3 },
-    sun: { color: '#cfc4ff', intensity: 1.1, position: [60, 90, -90] },
+    skyTop: '#0d0a14', skyBottom: '#5a2414',
+    fog: '#3a1a12', fogDensity: 0.0012,
+    // Grey stone under a cold key light, warmed from below by the lava sea.
+    hemi: { sky: '#c8cad6', ground: '#8a7468', intensity: 1.5 },
+    sun: { color: '#eeeaf6', intensity: 1.5, position: [70, 110, -80] },
     lineGlow: '#ffd9a0',
     palette: {
-      grass: '#7c7690', dirt: '#8d8598', wall: '#8a7d68', oob: '#6e6680',
-      foulLine: '#e8d6a8', back: '#5a4e58', pitWall: '#4a4050', pit: '#ff5a00',
-      rough: '#4a4456', water: '#ff6a10', chomp: '#ffd03f',
+      grass: '#8c8b9c', dirt: '#9a98a8', wall: '#8a8468', oob: '#6e6a72',
+      foulLine: '#e8d6a8', back: '#6a6660', pitWall: '#4a4050', pit: '#ff5a00',
+      rough: '#5a5866', water: '#ff6a10', chomp: '#ffd03f',
     },
-    emissive: { pit: '#ff4800', water: '#ff5a00', chomp: '#ffb300' },
-    foulMult: 0.74,
-    horizon: '#1a1114', horizonY: -30,
-    exposure: 1.25,
+    emissive: { pit: '#ff5a08', water: '#ff5a00', chomp: '#ffb300' },
+    foulMult: 0.82,
+    paint: { gain: 3.3 },
+    infield: { mound: 0x8d93a6 },                    // a blue-grey stone disc
+    props: { thwomp: '#7f8a92', grate: '#9a6238', rivet: '#4f5258', lava: '#ff6410' },
+    // The keep stands in a lava sea, ringed by black rock with lava falls.
+    horizonY: -16,
+    backdrop: {
+      sea: { color: '#e04a08', glow: true },
+      ridges: [
+        { radius: 300, height: 120, base: '#2a1a16', peak: '#5a4a44', count: 36, seed: 11, jag: 0.55, y: -16, emissiveStreaks: { color: '#ff6a10', every: 5 } },
+        { radius: 470, height: 190, base: '#170f10', peak: '#3a2c2c', count: 30, seed: 29, jag: 0.5, y: -16 },
+      ],
+    },
+    exposure: 1.1,
+    // No lamps as such: a low warm light where each pool glows.
     lamps: [
-      // torches on the battlements
-      { x: -44, y: 24, z: 112, color: '#ff9a3a', intensity: 40, decay: 1, glow: 6 },
-      { x: 44, y: 24, z: 112, color: '#ff9a3a', intensity: 40, decay: 1, glow: 6 },
-      { x: 0, y: 30, z: 122, color: '#ff8a2a', intensity: 30, decay: 1, glow: 5 },
-      { x: -70, y: 20, z: 40, color: '#ff7a1a', intensity: 26, decay: 1, glow: 5 },
-      { x: 70, y: 20, z: 40, color: '#ff7a1a', intensity: 26, decay: 1, glow: 5 },
-      // the lava pools light the stone around them
-      { x: -48, y: 6, z: 46, color: '#ff6a10', intensity: 34, decay: 1, glow: 0 },
-      { x: 48, y: 6, z: 46, color: '#ff6a10', intensity: 34, decay: 1, glow: 0 },
-      { x: -30, y: 4, z: -14, color: '#ff6a10', intensity: 22, decay: 1, glow: 0 },
-      { x: 30, y: 4, z: -14, color: '#ff6a10', intensity: 22, decay: 1, glow: 0 },
+      { x: -42, y: 5, z: 58, color: '#ff7a20', intensity: 9, decay: 1, glow: 0 },
+      { x: 42, y: 5, z: 58, color: '#ff7a20', intensity: 9, decay: 1, glow: 0 },
+      { x: 0, y: 6, z: 78, color: '#ff7a20', intensity: 9, decay: 1, glow: 0 },
     ],
   },
 
@@ -122,11 +155,22 @@ export const THEMES = {
       foulLine: '#e8e3cf', back: '#5e7264', pitWall: '#4f4438', pit: '#56402a',
       rough: '#6b4a2e', water: '#7fc9dd', chomp: '#e0b84a',
     },
-    emissive: { water: '#6fc0d8' },
+    // the river is part of the park's paint (dark water, white where it breaks)
+    emissive: {},
     foulMult: 0.78,
-    horizon: '#3a6236', horizonY: -36,
+    paint: { gain: 2.6 },
+    infield: { mound: 0x8a6238 },                    // a barrel head let into the ground
+    hide: ['foulLine'],                              // the foul poles are beanstalks (hazards.js), not posts
+    // Deep jungle on every side, fading into mist.
+    horizon: '#2f5a30', horizonY: -30,
+    backdrop: {
+      ridges: [
+        { radius: 250, height: 70, base: '#1f4a2a', peak: '#3f8a3c', count: 44, seed: 7, jag: 0.45, y: -30, spread: 0.2 },
+        { radius: 400, height: 120, base: '#3a6a52', peak: '#7fa894', count: 36, seed: 19, jag: 0.5, y: -30, spread: 0.2 },
+      ],
+    },
     mow: 0.03, mowCell: 18,
-    exposure: 0.95,
+    exposure: 1.0,
   },
 
   'Peach Garden': {
@@ -143,7 +187,14 @@ export const THEMES = {
     },
     emissive: { water: '#5fb0e0' },
     foulMult: 0.84,
-    horizon: '#8e8a90', horizonY: -48,
+    paint: { gain: 1.75 },
+    infield: { mound: 0xb5553f },                    // terracotta brick
+    // The castle lawn, with mountains behind.
+    horizon: '#5a9a44', horizonY: -14,
+    backdrop: {
+      ridges: [{ radius: 430, height: 150, base: '#4a6a4a', peak: '#9aa49a', count: 34, seed: 23, jag: 0.5, y: -14 }],
+      clouds: { count: 12, color: '#ffffff', y: 150, radius: 480, seed: 9 },
+    },
     mow: 0.05, mowCell: 12,
     exposure: 1.0,
   },
@@ -163,7 +214,16 @@ export const THEMES = {
     },
     emissive: {},
     foulMult: 0.8,
-    horizon: '#b39468', horizonY: -66,
+    paint: { gain: 1.15 },
+    // Open desert: dunes to the horizon.
+    horizon: '#c9aa72', horizonY: -30,
+    backdrop: {
+      ridges: [
+        { radius: 330, height: 46, base: '#b89462', peak: '#ecd9a4', count: 30, seed: 13, jag: 0.7, y: -30, spread: 0.5 },
+        { radius: 520, height: 80, base: '#c9a878', peak: '#f0dfb4', count: 26, seed: 31, jag: 0.6, y: -30, spread: 0.5 },
+      ],
+    },
+    props: { trunk: '#8a6a45', leaf: '#4fa63f', tornado: '#e2c88e', sandPad: '#c9a763' },
     exposure: 1.0,
     // Wario Palace's mound area: muted purple, breaking from the sandy
     // infield dirt everywhere else uses. infield.mound recolors the built
@@ -181,8 +241,8 @@ export const THEMES = {
     label: 'Picture-Book Meadow',
     skyTop: '#3f8fe0', skyBottom: '#bfe8f8',
     fog: '#cfeaf4', fogDensity: 0.0011,
-    hemi: { sky: '#d8ecff', ground: '#5fa848', intensity: 1.05 },
-    sun: { color: '#fff8e0', intensity: 1.2, position: [-50, 110, -50] },
+    hemi: { sky: '#d8ecff', ground: '#5fa848', intensity: 0.7 },
+    sun: { color: '#fff8e0', intensity: 1.7, position: [-50, 110, -50] },
     lineGlow: '#ffffff',
     palette: {
       grass: '#5cc24f', dirt: '#d8b878', wall: '#d9cdb0', oob: '#62b84a',
@@ -191,7 +251,15 @@ export const THEMES = {
     },
     emissive: { water: '#3fa0e0' },
     foulMult: 0.86,
-    horizon: '#5cb44a', horizonY: -42,
+    paint: { gain: 1.05 },
+    infield: { mound: 0xc3a26a },                    // pale dirt
+    // A green island in a blue sea.
+    horizon: '#5cb44a', horizonY: -14,
+    backdrop: {
+      sea: { color: '#2f7fe0' },
+      ridges: [{ radius: 330, height: 40, base: '#3f9a3c', peak: '#7fd45a', count: 22, seed: 17, jag: 0.8, y: -14, spread: 0.6 }],
+      clouds: { count: 18, color: '#ffffff', y: 110, radius: 440, seed: 2 },
+    },
     mow: 0.05, mowCell: 16,
     exposure: 1.0,
   },
@@ -212,24 +280,15 @@ export const THEMES = {
     },
     emissive: {},
     foulMult: 0.92,
+    paint: { gain: 1.7 },
+    infield: { mound: 0x2038b0 },                    // the board itself, ringed in grey
     horizon: '#020208', horizonY: -16,
     exposure: 1.1,
     lamps: [
-      { x: -70, y: 70, z: 128, color: '#e6efff', intensity: 40, decay: 1, glow: 10 },
-      { x: 70, y: 70, z: 128, color: '#e6efff', intensity: 40, decay: 1, glow: 10 },
-      { x: -84, y: 62, z: 30, color: '#e6efff', intensity: 32, decay: 1, glow: 9 },
-      { x: 84, y: 62, z: 30, color: '#e6efff', intensity: 32, decay: 1, glow: 9 },
-    ],
-    // HIT / COIN / bonus pads — colors only, positions approximate
-    decals: [
-      { x: -25, z: 50, r: 7, color: '#d42b2b' },   // HIT
-      { x: 25, z: 50, r: 7, color: '#d42b2b' },    // HIT
-      { x: 0, z: 62, r: 7, color: '#d42b2b' },     // HIT
-      { x: -45, z: 60, r: 8, color: 'rainbow' },   // ? pad
-      { x: 45, z: 60, r: 8, color: 'rainbow' },    // ? pad
-      { x: -20, z: 78, r: 7, color: '#2fa83c' },   // COIN
-      { x: 20, z: 78, r: 7, color: '#2fa83c' },    // COIN
-      { x: 0, z: 82, r: 7, color: '#d4742b' },     // 2B HIT
+      { x: -70, y: 70, z: 128, color: '#e6efff', intensity: 40, decay: 1, glow: 0 },
+      { x: 70, y: 70, z: 128, color: '#e6efff', intensity: 40, decay: 1, glow: 0 },
+      { x: -84, y: 62, z: 30, color: '#e6efff', intensity: 32, decay: 1, glow: 0 },
+      { x: 84, y: 62, z: 30, color: '#e6efff', intensity: 32, decay: 1, glow: 0 },
     ],
   },
 };

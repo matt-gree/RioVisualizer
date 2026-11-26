@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-79.756 -35.776 159.600 152.400">
+  <!-- Toy Field: the playing field in metres (x across, z from home plate out). Written by tools/trace_fields.py. -->
+  <rect id="ground" x="-79.756" y="-35.776" width="159.600" height="152.400" fill="#0229b5"/>
+  <circle cx="2.22" cy="-3.77" r="0.28" fill="#f4f4ee"/>
+  <circle cx="-2.26" cy="-3.73" r="0.28" fill="#f4f4ee"/>
+  <circle cx="-4.25" cy="1.53" r="0.30" fill="#f4f4ee"/>
+  <circle cx="4.19" cy="1.51" r="0.30" fill="#f4f4ee"/>
+  <circle cx="-0.01" cy="17.88" r="4.08" fill="none" stroke="#f4f4ee" stroke-width="0.54"/>
+  <circle cx="15.59" cy="17.85" r="0.48" fill="#f4f4ee"/>
+  <circle cx="-15.62" cy="17.88" r="0.45" fill="#f4f4ee"/>
+  <circle cx="-17.84" cy="20.08" r="0.46" fill="#f4f4ee"/>
+  <circle cx="17.79" cy="20.09" r="0.47" fill="#f4f4ee"/>
+  <circle cx="-0.04" cy="33.54" r="0.45" fill="#f4f4ee"/>
+  <circle cx="-2.22" cy="35.73" r="0.47" fill="#f4f4ee"/>
+  <circle cx="33.34" cy="35.74" r="0.41" fill="#f4f4ee"/>
+  <circle cx="2.16" cy="35.75" r="0.46" fill="#f4f4ee"/>
+  <circle cx="-33.44" cy="35.79" r="0.32" fill="#f4f4ee"/>
+  <circle cx="-0.03" cy="37.89" r="0.48" fill="#f4f4ee"/>
+  <circle cx="35.53" cy="37.87" r="0.33" fill="#f4f4ee"/>
+  <circle cx="-17.80" cy="51.32" r="0.47" fill="#f4f4ee"/>
+  <circle cx="17.79" cy="51.32" r="0.47" fill="#f4f4ee"/>
+  <circle cx="15.62" cy="53.53" r="0.49" fill="#f4f4ee"/>
+  <circle cx="-19.99" cy="53.46" r="0.44" fill="#f4f4ee"/>
+  <circle cx="-15.63" cy="53.52" r="0.50" fill="#f4f4ee"/>
+  <circle cx="19.96" cy="53.50" r="0.43" fill="#f4f4ee"/>
+  <circle cx="-17.79" cy="55.69" r="0.45" fill="#f4f4ee"/>
+  <circle cx="17.77" cy="55.71" r="0.46" fill="#f4f4ee"/>
+  <circle cx="5.83" cy="63.33" r="0.52" fill="#f4f4ee"/>
+  <circle cx="-5.82" cy="63.37" r="0.50" fill="#f4f4ee"/>
+  <circle cx="-8.49" cy="65.02" r="0.51" fill="#f4f4ee"/>
+  <circle cx="8.45" cy="65.07" r="0.50" fill="#f4f4ee"/>
+  <circle cx="-5.36" cy="66.41" r="0.47" fill="#f4f4ee"/>
+  <circle cx="5.35" cy="66.44" r="0.47" fill="#f4f4ee"/>
+  <circle cx="33.81" cy="71.62" r="0.35" fill="#f4f4ee"/>
+  <circle cx="-14.86" cy="83.05" r="0.41" fill="#f4f4ee"/>
+  <circle cx="14.78" cy="83.10" r="0.39" fill="#f4f4ee"/>
+  <circle cx="11.76" cy="84.13" r="0.37" fill="#f4f4ee"/>
+  <circle cx="-11.81" cy="84.15" r="0.36" fill="#f4f4ee"/>
+</svg>

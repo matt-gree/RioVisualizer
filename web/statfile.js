@@ -134,7 +134,22 @@ export function buildStatPanel(container, { onEvent, onStatus }) {
     let json;
     try { json = JSON.parse(await file.text()); }
     catch (e) { status(`Not valid JSON: ${e}`); return; }
+    loadStat(json);
+  });
 
+  // ?statfile=<name> loads a file from the server's stat-file folder
+  const deepLink = new URLSearchParams(location.search).get('statfile');
+  if (deepLink) {
+    const section = container.closest('details');
+    if (section) section.open = true;
+    status('Loading stat file…');
+    fetch(`/api/stat/file/${encodeURIComponent(deepLink)}`)
+      .then(r => r.json())
+      .then(json => json.error ? status(json.error) : loadStat(json))
+      .catch(e => status(`Could not load ${deepLink}: ${e}`));
+  }
+
+  async function loadStat(json) {
     const resp = await fetch('/api/stat/load', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(json),
@@ -161,5 +176,5 @@ export function buildStatPanel(container, { onEvent, onStatus }) {
 
     filterBox.style.display = 'block';
     renderList(data.events);
-  });
+  }
 }

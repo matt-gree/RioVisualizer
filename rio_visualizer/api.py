@@ -31,6 +31,7 @@ from pyrio.hit_simulation import (
     simulate_hit,
 )
 from pyrio import hit_simulation as hit_sim
+from rio_visualizer import physics
 from pyrio.stat_file_parser import StatObj, EventObj, EventSearch
 
 try:
@@ -40,6 +41,16 @@ except Exception:  # pragma: no cover - rio_tags is optional
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 STADIUM_DIR = DATA_DIR / "stadiums"
+# Per-stadium additions merged into the stadium payload by load_stadium():
+#   <name>.paint.json    where each triangle sits in the park's baked
+#                        picture, web/parks/<slug>.webp (tools/bake_paint.py) -> "Paint"
+#   <name>.colours.json  the colours-only look: a flat colour per out-of-play
+#                        surface (tools/bake_paint.py)                 -> "Colours"
+#   <name>.plan.json     the colours look's field plan: the playing field as
+#                        vector shapes, web/parks/<slug>.svg (tools/trace_fields.py) -> "Plan"
+#   <name>.park.json     hazards, pads and set pieces (hand-kept)      -> "Park"
+EXTRAS_DIR = DATA_DIR / "extras"
+_EXTRAS = (("Paint", "paint"), ("Colours", "colours"), ("Plan", "plan"), ("Park", "park"))
 
 POSITION_NAMES = ["P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF"]
 
@@ -173,6 +184,74 @@ def hit_details(result):
     }
 
 
+
+# ------------------------------------------------------------------ live ball
+# pyRio's trajectory ends at the first ground contact. physics.continue_ball
+# plays the hit out in a park: bounces, the roll, walls, and the hazards.
+
+_stadium_cache = {}
+
+
+def _stadium(name):
+    """load_stadium(), parsed once per park."""
+    if name not in _stadium_cache:
+        _stadium_cache[name] = load_stadium(name)
+    return _stadium_cache[name]
+
+
+def _hit_seed(kwargs_or_inputs):
+    get = kwargs_or_inputs.get if isinstance(kwargs_or_inputs, dict) else lambda k, d=0: getattr(kwargs_or_inputs, k, d)
+    return (int(get("rand_1", get("rng1", 0)) or 0) * 31 + int(get("rand_2", get("rng2", 0)) or 0)) * 31 \
+        + int(get("rand_3", get("rng3", 0)) or 0)
+
+
+def play_out(path, result, stadium_name, **options):
+    """Extend a path dict in place with the ball's life after the flight.
+
+    Adds to ``path``:
+      points      now runs from contact to the end of the play
+      land_frame  index into points of the first ground contact (None if the
+                  ball left the park or was held first)
+      events      [{frame, type, pos, ...}] — land, bounce, wall, hazard,
+                  capture, release, star, panel, and the outcome
+      outcome     home_run | foul | ground_rule_double | stopped | fielded |
+                  in_play | caught
+    ``final`` and ``max_height_point`` keep describing the flight itself, so
+    the carry distance on screen is still the carry. Returns False (path
+    untouched) when the park is unknown."""
+    stadium = _stadium(stadium_name) if stadium_name else None
+    if stadium is None:
+        return False
+    garlic = getattr(result, "garlic_trajectory", None)
+    accel = (0.0, 0.0, 0.0) if garlic else result.acceleration
+    played = physics.continue_ball(stadium, result.trajectory, accel, **options)
+    path["points"] = played["points"]
+    path["land_frame"] = played["land_frame"]
+    path["events"] = played["events"]
+    path["outcome"] = played["outcome"]
+    # Where the landing marker goes. A home run keeps pyRio's projected landing
+    # as `final` (so the distance shown is the projected carry) and marks where
+    # it left the park; anything else lands where the park says it landed.
+    land = next((e for e in played["events"] if e["type"] == "land"), None)
+    last = played["events"][-1] if played["events"] else None
+    if played["outcome"] == "home_run":
+        path["mark"] = last["pos"]
+    elif land:
+        path["final"] = land["pos"]
+    elif last:
+        path["final"] = last["pos"]
+    return True
+
+
+def _live_options(batting_json):
+    return {
+        "seed": batting_json.get("hazard_seed", _hit_seed(batting_json)),
+        "hazards": batting_json.get("hazards", True) is not False,
+        "mystery_blocks": batting_json.get("mystery_blocks"),
+        "star_plants": batting_json.get("star_plants"),
+    }
+
+
 def compute_paths(batting_json, out):
     count = 1 if "override_vertical_range" in batting_json else 5
 
@@ -193,12 +272,20 @@ def compute_paths(batting_json, out):
         if len(points) == 0:
             continue
 
-        out["paths"].append({
+        path = {
             "points": points,
             "final": points[-1],
             "max_height_point": max(points, key=lambda p: p[1]),
             "vertical_range": kwargs.get("override_vertical_range"),
-        })
+        }
+        # With a park named, play the ball out in it (live_ball: false opts out).
+        if batting_json.get("stadium") and batting_json.get("live_ball", True) is not False:
+            try:
+                if play_out(path, result, batting_json["stadium"], **_live_options(kwargs)):
+                    path["hr"] = path["outcome"] == "home_run"
+            except Exception as e:
+                out["errors"].append(f"live ball (vertical range {i}): {e!r}")
+        out["paths"].append(path)
 
         if out["details"] is None:
             out["details"] = hit_details(result)
@@ -465,6 +552,32 @@ def list_stat_events(stat, search, filters=None):
     return events
 
 
+def _play_out_event(path, result, ev, inp, stadium_name):
+    """play_out() for a recorded event, using what the stat file knows about
+    how the play ended: a ball caught in the air stops at the catch, and a ball
+    fielded off the ground stops where the first fielder picked it up."""
+    contact = ev.contact_dict() or {}
+    secondary = str(contact.get("Contact Result - Secondary", ""))
+    fielder = contact.get("First Fielder") or {}
+    landing = [contact.get(f"Ball Landing Position - {ax}") for ax in "XYZ"]
+    if "caught" in secondary.lower() and all(isinstance(v, (int, float)) for v in landing):
+        # The recorded landing of a catch is the ball's position at the glove.
+        pts = path["points"]
+        cut = min(range(len(pts)), key=lambda i: sum((pts[i][k] - landing[k]) ** 2 for k in range(3)))
+        path["points"] = pts[:cut + 1]
+        path["land_frame"] = None
+        path["events"] = [{"frame": cut, "type": "caught", "pos": pts[cut]}]
+        path["outcome"] = "caught"
+        path["final"] = pts[cut]
+        return
+    path["hr"] = "HR" in str(ev.result_of_AB())
+    options = {"seed": _hit_seed(inp)}
+    fx, fz = fielder.get("Fielder Position - X"), fielder.get("Fielder Position - Z")
+    if isinstance(fx, (int, float)) and isinstance(fz, (int, float)):
+        options["stop_at"] = [fx, fz]
+    play_out(path, result, stadium_name, **options)
+
+
 def simulate_stat_event(stat, event_num):
     """Replay one stat-file event through the engine, returned in the same shape
     as ``simulate()`` so the renderer can draw it unchanged."""
@@ -491,12 +604,17 @@ def simulate_stat_event(stat, event_num):
 
     points = trajectory_points(result)
     if points:
-        out["paths"].append({
+        path = {
             "points": points,
             "final": points[-1],
             "max_height_point": max(points, key=lambda p: p[1]),
             "vertical_range": None,
-        })
+        }
+        try:
+            _play_out_event(path, result, ev, inp, out["stadium"])
+        except Exception as e:
+            out["errors"].append(f"live ball: {e!r}")
+        out["paths"].append(path)
     out["details"] = hit_details(result)
 
     batter_id = CHARACTERNAME_TO_ID.get(ev.batter())
@@ -555,13 +673,18 @@ def simulate_stat_events(stat, search, filters=None):
             continue
         if first_inp is None:
             first_inp = inp
-        out["paths"].append({
+        path = {
             "points": points,
             "final": points[-1],
             "max_height_point": max(points, key=lambda p: p[1]),
             "vertical_range": None,
             "label": f"{s['batter']} · {s['result']}",
-        })
+        }
+        try:
+            _play_out_event(path, result, ev, inp, out["stadium"])
+        except Exception as e:
+            out["errors"].append(f"live ball (event {s['event_num']}): {e!r}")
+        out["paths"].append(path)
 
     # When the filter is pinned to one batter, draw a representative batter box.
     batter = (filters or {}).get("batter")
@@ -593,9 +716,19 @@ def stadium_path(name):
 
 
 def load_stadium(name):
-    """Return a stadium's parsed JSON, or None if the name is unknown."""
+    """Return a stadium's parsed JSON, or None if the name is unknown.
+
+    The collision triangles come from data/stadiums; anything in data/extras
+    for the same park rides along under its own key (see EXTRAS_DIR)."""
     p = stadium_path(name)
-    return json.loads(p.read_text()) if p else None
+    if not p:
+        return None
+    stadium = json.loads(p.read_text())
+    for key, suffix in _EXTRAS:
+        extra = EXTRAS_DIR / f"{name}.{suffix}.json"
+        if extra.is_file():
+            stadium[key] = json.loads(extra.read_text())
+    return stadium
 
 
 def list_characters():

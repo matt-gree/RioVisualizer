@@ -28,6 +28,15 @@
 // Per-path flags consumed from sim.paths[i]:
 //   points  [[x,y,z], ...] 60 fps flight samples (game coords)
 //   final   [x,y,z] landing point
+//   events  [{frame, type, pos, hazard?, ...}] — set when the server played the
+//           ball out in the park (rio_visualizer.physics): land, bounce, wall,
+//           hazard, capture, release, star, panel, then the outcome. `points`
+//           then runs to the end of the play, not just the flight: rings mark
+//           each contact and the park's hazards act the events out.
+//   land_frame  index of the first ground contact (markers appear then)
+//   mark    [x,y,z] where the landing marker goes when that is not `final`
+//           (a home run: `final` is the projected landing, `mark` is where
+//           the ball left the park)
 //   out     bool — red-X landing marker + trail transitions to red after
 //           landing (plain trails fade; a star shimmer blends to red)
 //   hr      bool — home run: celebratory gradient-crawl tube trail. The drawn
@@ -52,11 +61,13 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { getTheme } from './themes.js';
 import { applyEnvironment as applyStreamEnvironment, buildStadium as buildStreamStadium, pulseGlow, setupSunShadows } from './stadium.js';
+import { buildHazards, buildHazardColliders } from './hazards.js';
 
 const METERS_TO_FEET = 3.28084;
 const PATH_COLORS = [0xffffff, 0xffd24d, 0x6ecbff, 0xff8fe1, 0x9dff8f];
 
 // ---- effect timing (all cinematic-mode; pure functions of elapsed time) ----
+const IMPACT_MS = 520;              // bounce / wall / hazard ring lifetime
 const RED_FADE_MS = 500;            // out-trail color fade after landing
 const OUT_RED = new THREE.Color(0xff3b30); // matches the landing X marker
 const TRAIL_RADIUS = 0.34;          // every flight trail is a tube this thick; the HR
@@ -240,15 +251,22 @@ export class HitRenderer {
    */
   // shadows: sun + lamp shadow maps, baked once per stadium (see _bakeShadows)
   // night:   use the park's after-dark theme where it has one (themes.js)
+  // paint:   true draws each park in its baked picture of the real field and
+  //          walls; false is the colours look (one flat colour per surface,
+  //          with the field's true shapes laid on as clean vector geometry).
+  //          See setPaint().
   // autoRender: false leaves the frame loop off (the stills page drives it)
-  constructor({ viewport, labels, orbit = true, cinematic = false, fixedCam = false, viewMode = 'stream', perf = false, shortHitM = null, shadows = true, night = false, autoRender = true }) {
+  constructor({ viewport, labels, orbit = true, cinematic = false, fixedCam = false, viewMode = 'stream', perf = false, shortHitM = null, shadows = true, night = false, paint = true, autoRender = true }) {
     this.viewport = viewport;
     this.viewMode = viewMode;
     this.cinematic = cinematic;
     this.fixedCam = fixedCam;
     this.shadows = shadows;
     this.night = night;
+    this.paint = paint;
     this._stadiumBuild = null; // stream-view park parts (stadium.js buildStadium)
+    this._hazards = null;      // the park's hazards and set pieces (hazards.js)
+    this._impacts = [];        // bounce / wall / hazard rings for the current shot
     this.perf = perf; // log frames that blow the budget (opt-in, ?perf=1)
     this.shortHitM = shortHitM ?? HitRenderer.SHORT_HIT_DISTANCE_M;
 
@@ -358,6 +376,16 @@ export class HitRenderer {
     on = !!on;
     if (on === this.night) return;
     this.night = on;
+    this.buildStadium();
+    this.buildHitScene();
+    this._dirty = true;
+  }
+
+  /** Painted parks (true) or the colours look (false). */
+  setPaint(on) {
+    on = !!on;
+    if (on === this.paint) return;
+    this.paint = on;
     this.buildStadium();
     this.buildHitScene();
     this._dirty = true;
@@ -548,7 +576,7 @@ export class HitRenderer {
     for (const [hand, box] of Object.entries(this._handBoxes)) {
       const on = hand === this._batterHand;
       box.userData.fillMat.opacity = on ? 0.3 : 0;
-      box.userData.outlineMat.opacity = on ? 0.95 : 0.5;
+      box.userData.outlineMat.opacity = on ? 0.95 : box.userData.restOpacity;
     }
   }
 
@@ -653,18 +681,24 @@ export class HitRenderer {
     this._handBoxes = null;
     this._stadiumMesh = null;
     this._stadiumBuild = null;
+    this._hazards = null;
 
     const theme = this._theme();
     this.applyEnvironment(theme);
 
     if (this.viewMode === 'stream') {
-      const built = buildStreamStadium(this.stadiumJsonCache, theme, { shadows: this.shadows });
+      const built = buildStreamStadium(this.stadiumJsonCache, theme, { shadows: this.shadows, paint: this.paint });
       this.stadiumGroup.add(built.group);
       this._stadiumBuild = built;
       this._stadiumMesh = built.base; // HR flight-truncation raycast target
-      this.pulsingMaterials = built.pulsing;
+      this._hazards = buildHazards(this.stadiumJsonCache.Park, theme, { shadows: this.shadows, glowTexture: this.glowTexture });
+      built.group.add(this._hazards.group);
+      built.glow.push(...this._hazards.glow);
+      this.pulsingMaterials = [...built.pulsing, ...this._hazards.pulsing];
+      this._hazards.update(performance.now());
       this._buildInfield(theme);
       this._bakeShadows();
+      built.ready.then(() => { this._dirty = true; });
       return;
     }
 
@@ -711,6 +745,8 @@ export class HitRenderer {
     edgeGeo.setAttribute('color', new THREE.Float32BufferAttribute(edgeColors, 3));
     this.stadiumGroup.add(new THREE.LineSegments(edgeGeo,
       new THREE.LineBasicMaterial({ vertexColors: true })));
+    // the hazards' own collision triangles, where the physics tests them
+    this.stadiumGroup.add(buildHazardColliders(this.stadiumJsonCache.Park));
   }
 
   // Bases, home plate, batter's boxes + pitcher's mound (stream view). Every
@@ -723,13 +759,18 @@ export class HitRenderer {
     const white = new THREE.MeshLambertMaterial({ color: 0xf4f2ea, side: THREE.DoubleSide });
     const dirt = new THREE.MeshLambertMaterial({ color: infield.mound || 0xb98d5e });
 
-    // mound: low dirt cone + rubber, centered on the pitching coordinate
-    const mound = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 3.0, 0.42, 32), dirt);
-    mound.castShadow = mound.receiveShadow = this.shadows;
-    mound.position.set(0, 0.21, MOUND_Z);
-    this.stadiumGroup.add(mound);
+    // mound: low dirt cone + rubber, centered on the pitching coordinate. A
+    // painted park already shows its own mound (stone at Bowser Castle, the
+    // sun emblem at Wario Palace), so there only the rubber is added.
+    const painted = this.paint && !!this.stadiumJsonCache?.Paint && theme.paint !== false;
+    if (!painted) {
+      const mound = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 3.0, 0.42, 32), dirt);
+      mound.castShadow = mound.receiveShadow = this.shadows;
+      mound.position.set(0, 0.21, MOUND_Z);
+      this.stadiumGroup.add(mound);
+    }
     const rubber = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.06, 0.22), white);
-    rubber.position.set(0, 0.46, MOUND_Z);
+    rubber.position.set(0, painted ? 0.06 : 0.46, MOUND_Z);
     this.stadiumGroup.add(rubber);
 
     // 1B/2B/3B at the game's throw-target coordinates; corners face the basepaths
@@ -747,8 +788,9 @@ export class HitRenderer {
     // strip just above the grass, built along +z inside a group so a
     // Y-rotation aims it down its azimuth; starts past the batter's boxes
     // so it never paints through them.
+    // A painted park carries the game's own foul lines, so none are added there.
     const FOUL_START_M = 3.2, FOUL_W = 0.24;
-    for (const sx of [1, -1]) {
+    for (const sx of painted ? [] : [1, -1]) {
       const az = sx * (this._foulAz?.[sx === 1 ? 'right' : 'left'] ?? Math.PI / 4);
       const len = Math.max((this._wallDistanceAt(az) ?? 95) - FOUL_START_M, 1);
       const strip = new THREE.Mesh(new THREE.PlaneGeometry(FOUL_W, len), white);
@@ -785,7 +827,8 @@ export class HitRenderer {
       const g = new THREE.Group();
       const hw = BOX_W / 2, hd = BOX_D / 2;
       const outlineMat = new THREE.LineBasicMaterial({
-        color: 0xf4f2ea, transparent: true, opacity: 0.5,
+        // a painted park has its own chalk boxes: ours only shows for the batter's side
+        color: 0xf4f2ea, transparent: true, opacity: painted ? 0 : 0.5,
       });
       const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(-hw, 0, -hd), new THREE.Vector3(hw, 0, -hd),
@@ -801,7 +844,7 @@ export class HitRenderer {
       fill.position.y = 0.03;
       g.add(fill);
       g.position.set(0.05 + gx, 0, 0.3);
-      g.userData = { fillMat, outlineMat };
+      g.userData = { fillMat, outlineMat, restOpacity: outlineMat.opacity };
       this.stadiumGroup.add(g);
       return g;
     };
@@ -830,6 +873,9 @@ export class HitRenderer {
     const spray = fx && opts.spray;
     const feet = opts.unitsFeet ?? stream; // stream defaults to feet
     const whole = stream;                  // broadcast: whole feet, no decimals
+    this._impacts = [];
+    // the hazards act out the first path's events (single-shot replays)
+    if (this._hazards) this._hazards.setEvents(!spray && sim.paths.length ? sim.paths[0].events : null);
 
     sim.paths.forEach((path, idx) => {
       const color = PATH_COLORS[idx % PATH_COLORS.length];
@@ -839,15 +885,23 @@ export class HitRenderer {
       // HRs (star-swing homers included): stop the drawn flight where it
       // first meets stadium geometry so the ball never clips through the
       // stands. The recorded final/distance stay untruncated.
-      const pts = (fx && path.hr === true)
+      // A path the sim played out (path.events) already ends where the ball
+      // ends: at the stands on a home run, at rest or in a glove otherwise.
+      const played = Array.isArray(path.events);
+      const pts = (fx && path.hr === true && !played)
         ? this._truncateAtStadium(path.points) : path.points;
       // where the drawn ball actually stops (the wall on a truncated HR) —
       // the hero camera settles its look here, not on the phantom landing
-      this._drawnStops[idx] = pts !== path.points ? pts[pts.length - 1] : null;
+      this._drawnStops[idx] = (played || pts !== path.points) ? pts[pts.length - 1] : null;
       const nFrames = pts.length;
       const doneAtMs = spray
         ? SPRAY_STAGGER_MS * idx + SPRAY_REVEAL_MS
         : (Math.max(nFrames - 1, 0) / 60) * 1000;
+      // markers and labels appear when the ball first comes down, not when it
+      // has finished rolling
+      const landAtMs = (!spray && played && path.land_frame != null)
+        ? Math.min(doneAtMs, (path.land_frame / 60) * 1000) : doneAtMs;
+      if (fx && !spray && played) this._addImpacts(path.events, stream);
 
       let trail = null;
       if (fx) {
@@ -861,6 +915,7 @@ export class HitRenderer {
         trail.fullCount = nFrames;
         trail.out = isOut;
         trail.doneAtMs = doneAtMs;
+        trail.landAtMs = landAtMs;
         trail.revealDelayMs = spray ? SPRAY_STAGGER_MS * idx : 0;
         trail.revealDurMs = spray ? SPRAY_REVEAL_MS : null; // null = flight-synced
         // out: plain trails fade to red; a star swing that ends in an out
@@ -895,7 +950,7 @@ export class HitRenderer {
       const [fx_, fy, fz] = path.final;
       // marker/label sit where the drawn ball stops (the wall on a truncated
       // HR); the labeled distance is always the recorded carry
-      const mark = pts !== path.points ? pts[pts.length - 1] : path.final;
+      const mark = path.mark || (pts !== path.points ? pts[pts.length - 1] : path.final);
       const scale = feet ? METERS_TO_FEET : 1;
       const dist = Math.hypot(fx_, fy, fz);
       const distText = fmt(dist, feet, whole);
@@ -992,6 +1047,36 @@ export class HitRenderer {
           this.hitGroup.add(cyl);
         }
       }
+    }
+  }
+
+  // A ring where the ball strikes something after the flight: a bounce, a
+  // wall, a hazard. Each expands and fades from its event's frame.
+  _addImpacts(events, stream) {
+    const COLORS = { bounce: 0xffffff, wall: 0xffffff, hazard: 0xffd24d, star: 0xffd24d, release: 0x9dff8f };
+    for (const e of events) {
+      if (!(e.type in COLORS) || (e.type === 'hazard' && !['bounce', 'break', 'bite'].includes(e.result) && e.what !== 'starPad' && e.surface == null)) continue;
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.75, 1.0, 28),
+        new THREE.MeshBasicMaterial({ color: COLORS[e.type], side: THREE.DoubleSide, transparent: true, opacity: 0, depthWrite: false }));
+      ring.position.set(e.pos[0], e.pos[1], e.pos[2]);
+      ring.visible = false;
+      // ground contacts lie flat; anything else faces the camera
+      ring.userData = { atMs: (e.frame / 60) * 1000, flat: e.type === 'bounce', scale: e.type === 'bounce' ? 1 : 1.8 };
+      if (ring.userData.flat) { ring.rotation.x = -Math.PI / 2; ring.position.y = 0.06; }
+      this.hitGroup.add(ring);
+      this._impacts.push(ring);
+    }
+  }
+
+  _updateImpacts(elapsed) {
+    for (const ring of this._impacts) {
+      const k = (elapsed - ring.userData.atMs) / IMPACT_MS;
+      ring.visible = k >= 0 && k < 1;
+      if (!ring.visible) continue;
+      if (!ring.userData.flat) ring.quaternion.copy(this.camera.quaternion);
+      ring.scale.setScalar(ring.userData.scale * (0.6 + easeOutCubic(k) * 2.6));
+      ring.material.opacity = 0.9 * (1 - k);
     }
   }
 
@@ -1113,7 +1198,7 @@ export class HitRenderer {
       }
       this._updateTube(tr, elapsed, frameFloat);
 
-      const done = elapsed >= tr.doneAtMs;
+      const done = elapsed >= (tr.landAtMs ?? tr.doneAtMs);
       for (const f of tr.finishers) f.visible = done;
 
       if (tr.redAtMs != null) { // out: completed trail transitions to red
@@ -1535,6 +1620,9 @@ export class HitRenderer {
         if (this._cam) this._cam.lastBall.set(-p[0], p[1], p[2]);
       });
       this._updateEffects(elapsed);
+      this._updateImpacts(elapsed);
+      // hazards idle on the wall clock and act out the shot's events by frame
+      if (this._hazards) this._hazards.update(now, this.lastSim ? elapsed * 60 / 1000 : null);
       this._updateCinematicCamera(now, elapsed);
       this._renderFrame(now, pulsing);
       this._dirty = false;
@@ -1545,6 +1633,9 @@ export class HitRenderer {
         const p = points[frame % points.length];
         mesh.position.set(p[0], p[1], p[2]);
       }
+      // the hazards follow the first ball's loop
+      const lead = this.animatedBalls[0];
+      if (this._hazards) this._hazards.update(now, lead ? frame % lead.points.length : null);
       if (this.controls) this.controls.update();
       this._renderFrame(now, true);
     }
