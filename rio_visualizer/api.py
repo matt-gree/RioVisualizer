@@ -368,15 +368,21 @@ _OUTFIELD = (Position.LEFT_FIELD, Position.CENTER_FIELD, Position.RIGHT_FIELD)
 
 
 def fielder_reach(
-    character: Character, position: Position, hangtime: int, dive_type: str = "popfly"
+    character: Character,
+    position: Position,
+    hangtime: int,
+    dive_type: str = "popfly",
+    *,
+    is_superstar: bool = False,
 ) -> dict[str, Any]:
     """How far a fielder can get to in ``hangtime`` frames, running and diving.
 
     pyrio's ``fielder_reach``: the lockout, the run up to speed and the sprint,
     then the dive (longer with Sliding Catch). The radii are those distances
-    from the fielder's starting spot.
+    from the fielder's starting spot. A superstar fielder runs on the starred
+    speed stat.
     """
-    reach = pyrio_fielder_reach(character, position, hangtime)
+    reach = pyrio_fielder_reach(character, position, hangtime, is_superstar=is_superstar)
     if dive_type == "linedrive" and position not in _OUTFIELD:
         height = _LINE_DRIVE_HEIGHT_DK if character is Character.DK else _LINE_DRIVE_HEIGHT
     else:
@@ -408,6 +414,7 @@ def compute_fielders(body: dict[str, Any], out: dict[str, Any]) -> None:
                     Position(int(position)),
                     int(body.get("hangtime", 100)),
                     body.get("dive_type", "popfly"),
+                    is_superstar=bool(body.get("fielder_starred", False)),
                 )
             )
         except (KeyError, ValueError, TypeError) as e:

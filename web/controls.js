@@ -66,6 +66,7 @@ const SECTIONS = [
       { key: 'choose_fielder', label: 'Show positions', type: 'checkset',
         options: [[0, 'P'], [1, 'C'], [2, '1B'], [3, '2B'], [4, '3B'], [5, 'SS'], [6, 'LF'], [7, 'CF'], [8, 'RF']] },
       { key: 'fielder_id', label: 'Fielder character', type: 'select', options: 'characters', def: 0 },
+      { key: 'fielder_starred', label: 'Fielder starred', type: 'check', def: false },
       { key: 'dive_type', label: 'Dive type', type: 'radio', def: 'popfly',
         options: [['popfly', 'Pop fly'], ['linedrive', 'Line drive (IF)']] },
       { key: 'hangtime', label: 'Hangtime (frames)', type: 'slider', min: 0, max: 360, step: 1, def: 100 },
@@ -119,6 +120,7 @@ export async function buildControls(container, onChange) {
     // fielder options only matter when positions are shown
     if (!params.choose_fielder) {
       delete params.fielder_id;
+      delete params.fielder_starred;
       delete params.dive_type;
       delete params.hangtime;
     }
