@@ -657,7 +657,7 @@ export class HitRenderer {
     const mpR2 = mp ? (mp.radius ?? 13) ** 2 : 0;
 
     const pushTri = (pa, pb, pc, collisionType) => {
-      // stadium data is y-down; flip to y-up like the pygame renderer does
+      // stadium data is y-down; flip to y-up
       const tri = [pa, pb, pc].map(p => [p.X, -p.Y, p.Z]);
 
       if (this.viewMode === 'stream') {

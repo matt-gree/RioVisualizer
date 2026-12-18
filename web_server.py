@@ -16,11 +16,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from rio_visualizer import api
+from rio_visualizer import api  # puts the bundled pyrio on the path first
+from pyrio import RioError
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web"
 INSTRUCTIONS = ROOT / "instructions.txt"
+# Dolphin's stat-file folder; /api/stat/file/<name> serves files from here so a
+# page can deep-link a game with ?statfile=<name>.
+STAT_DIR = Path.home() / "Library/Application Support/Project Rio/StatFiles/MarioSuperstarBaseball"
 
 # Loaded stat files, keyed by an id handed back to the client on upload. In-memory
 # only (cleared on restart); fine for the standalone single-user dev server.
@@ -32,6 +36,8 @@ STATIC_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".png": "image/png",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
 }
 
 
@@ -45,6 +51,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        # A dev server: never let the browser hold on to a stale module or park.
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -65,10 +73,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/stadium/"):
             name = path[len("/api/stadium/"):]
-            sp = api.stadium_path(name)
-            if sp is None:
+            stadium = api.load_stadium(name)
+            if stadium is None:
                 return self.send_json({"error": "unknown stadium"}, 404)
-            return self.send_payload(sp.read_text(), "application/json; charset=utf-8")
+            return self.send_json(stadium)
+
+        if path.startswith("/api/stat/file/"):
+            target = (STAT_DIR / path[len("/api/stat/file/"):]).resolve()
+            if target.parent != STAT_DIR.resolve() or target.suffix != ".json" or not target.is_file():
+                return self.send_json({"error": "unknown stat file"}, 404)
+            return self.send_payload(target.read_bytes(), "application/json; charset=utf-8")
 
         if path == "/api/instructions":
             return self.send_payload(INSTRUCTIONS.read_text(), "text/plain; charset=utf-8")
@@ -99,45 +113,38 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "body must be a JSON object"}, 400)
             return self.send_json(api.simulate(body))
 
+        if path.startswith("/api/stat/") and not isinstance(body, dict):
+            return self.send_json({"error": "body must be a JSON object"}, 400)
+
         if path == "/api/stat/load":
-            # body is the decoded stat-file JSON itself
-            if not isinstance(body, dict):
-                return self.send_json({"error": "body must be a stat-file JSON object"}, 400)
+            # body is the stat file itself, encoded or decoded
             try:
-                stat = api.parse_stat(body)
-                search = api.EventSearch(stat)
-            except Exception as e:
-                return self.send_json({"error": f"could not parse stat file: {e}"}, 400)
+                loaded = api.parse_stat(body)
+            except RioError as e:
+                return self.send_json({"error": f"could not read stat file: {e}"}, 400)
             stat_id = uuid.uuid4().hex
-            _STATS[stat_id] = (stat, search)
+            _STATS[stat_id] = loaded
             return self.send_json({
                 "stat_id": stat_id,
-                "summary": api.stat_summary(stat),
-                "events": api.list_stat_events(stat, search, {}),
+                "summary": api.stat_summary(loaded),
+                "events": api.list_stat_events(loaded),
             })
 
-        if path == "/api/stat/events":
-            entry = _STATS.get(body.get("stat_id"))
-            if entry is None:
+        if path.startswith("/api/stat/"):
+            loaded = _STATS.get(body.get("stat_id"))
+            if loaded is None:
                 return self.send_json({"error": "unknown stat_id (re-upload the file)"}, 404)
-            stat, search = entry
-            return self.send_json({
-                "events": api.list_stat_events(stat, search, body.get("filters") or {}),
-            })
-
-        if path == "/api/stat/simulate":
-            entry = _STATS.get(body.get("stat_id"))
-            if entry is None:
-                return self.send_json({"error": "unknown stat_id (re-upload the file)"}, 404)
-            stat, _ = entry
-            return self.send_json(api.simulate_stat_event(stat, body.get("event_num")))
-
-        if path == "/api/stat/simulate_all":
-            entry = _STATS.get(body.get("stat_id"))
-            if entry is None:
-                return self.send_json({"error": "unknown stat_id (re-upload the file)"}, 404)
-            stat, search = entry
-            return self.send_json(api.simulate_stat_events(stat, search, body.get("filters") or {}))
+            filters = body.get("filters") or {}
+            if path == "/api/stat/events":
+                return self.send_json({"events": api.list_stat_events(loaded, filters)})
+            if path == "/api/stat/simulate":
+                try:
+                    event_num = int(body.get("event_num"))
+                except (TypeError, ValueError):
+                    return self.send_json({"error": "event_num must be a number"}, 400)
+                return self.send_json(api.simulate_stat_event(loaded, event_num))
+            if path == "/api/stat/simulate_all":
+                return self.send_json(api.simulate_stat_events(loaded, filters))
 
         return self.send_json({"error": "not found"}, 404)
 

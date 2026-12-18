@@ -1,8 +1,5 @@
-pygame
-pyopengl
-pysimplegui
-numpy
-
-# Hit simulation engine (pyRio submodule). Run `git submodule update --init`
-# to fetch it, then these provide pyRio's runtime deps.
--r pyRio/requirements.txt
+# Nothing to install: web_server.py needs only the standard library and pyrio.
+#
+# pyrio is the submodule: `git submodule update --init`. It needs only the
+# standard library, and rio_visualizer puts it on the path, so there's nothing
+# to install for it; `pip install -e ./pyrio` works too.
